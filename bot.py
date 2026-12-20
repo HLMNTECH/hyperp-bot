@@ -67,6 +67,7 @@ def handle(update, v, m, users):
                 uid,
                 HELP,
                 [
+                    ("Prices", "/price"),
                     ("Positions", "/positions"),
                     ("Balance", "/balance"),
                     ("Lock", "/pause"),
@@ -83,8 +84,21 @@ def handle(update, v, m, users):
                 f"Testnet · paused={m.control()[0]} · execution configured={enabled()}",
             )
         if cmd == "price":
-            c = a[0].upper()
-            return send(uid, c + " mid " + v.info.all_mids()[c])
+            require(len(a) <= 1, "Try /price or /price BTC")
+            mids = v.info.all_mids()
+            symbols = [a[0].upper()] if a else ["BTC", "ETH", "SOL"]
+            lines = [c + " mid " + str(mids.get(c, "unavailable")) for c in symbols]
+            return send(
+                uid,
+                "TESTNET · Mid prices\n" + "\n".join(lines),
+                [
+                    (
+                        "Refresh",
+                        "/price"
+                        + (" " + symbols[0] if a and symbols[0] in mids else ""),
+                    )
+                ],
+            )
         if cmd == "orders":
             orders = v.orders()
             return send(

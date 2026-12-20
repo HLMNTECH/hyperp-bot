@@ -33,7 +33,7 @@ Use base asset quantities, exact venue prices and standard symbols. Omit bracket
 | Command | Behavior |
 |---|---|
 | /start /status /pause /resume | Help, controls and lock |
-| /balance /positions /orders /price BTC | Fresh account, risk and mid quotes |
+| /balance /positions /orders /price [symbol] | Fresh account, risk and mid quotes (BTC, ETH and SOL by default) |
 | /history /pnl | Latest 20 synced fills and gross realized PnL plus current unrealized PnL |
 | /leverage BTC 3 | Set isolated leverage while flat with no open BTC orders |
 | /long BTC size [price] or /short BTC size [price] | GTC limit at supplied price, otherwise IOC capped at 0.5% from preview mid |

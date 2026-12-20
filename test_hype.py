@@ -292,3 +292,50 @@ class Additional(unittest.TestCase):
         v.info.all_mids.return_value = {"BTC": "50000"}
         with self.assertRaises(Refused):
             v.preview(["close", "BTC"], approved="49000")
+
+
+class PriceTests(unittest.TestCase):
+    @patch("bot.send")
+    def test_tap_and_symbol(self, send):
+        v = Mock()
+        v.info.all_mids.return_value = {"BTC": "100", "ETH": "20", "SOL": "5"}
+        for cmd, expected in [
+            ("/price", "BTC mid 100\nETH mid 20\nSOL mid 5"),
+            ("/price eth", "ETH mid 20"),
+            ("/price xyz", "XYZ mid unavailable"),
+        ]:
+            handle(
+                {
+                    "message": {
+                        "chat": {"type": "private", "id": 1},
+                        "from": {"id": 1},
+                        "text": cmd,
+                    }
+                },
+                v,
+                None,
+                {1},
+            )
+            self.assertEqual(
+                send.call_args.args[1], "TESTNET · Mid prices\n" + expected
+            )
+
+    @patch("bot.telegram")
+    @patch("bot.send")
+    def test_refresh(self, send, tg):
+        v = Mock()
+        v.info.all_mids.return_value = {"BTC": "101"}
+        handle(
+            {
+                "callback_query": {
+                    "from": {"id": 1},
+                    "message": {"chat": {"type": "private", "id": 1}},
+                    "data": "/price",
+                    "id": "new",
+                }
+            },
+            v,
+            None,
+            {1},
+        )
+        self.assertIn("BTC mid 101", send.call_args.args[1])
