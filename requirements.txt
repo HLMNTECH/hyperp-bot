@@ -1,0 +1,6 @@
+fastapi==0.141.1
+uvicorn==0.52.1
+psycopg[binary]==3.3.10
+hyperliquid-python-sdk==0.24.1
+httpx==0.28.1
+eth-account==0.13.7

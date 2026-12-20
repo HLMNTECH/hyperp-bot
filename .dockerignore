@@ -1,0 +1,8 @@
+*
+!requirements.txt
+!app.py
+!bot.py
+!terminal.py
+!memory.py
+!migrations/
+!migrations/*.sql
