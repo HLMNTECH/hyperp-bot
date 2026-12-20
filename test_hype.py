@@ -220,6 +220,43 @@ class Database(unittest.TestCase):
         send.assert_called_once()
         self.v.send.assert_not_called()
 
+    @patch("app.send")
+    def test_recommendations(self, send):
+        app.state.users = {7}
+        app.state.memory = self.m
+        os.environ["GROK_ALERT_TOKEN"] = "a" * 48
+        c = TestClient(app, headers={"Authorization": "Bearer " + "a" * 48})
+        endpoint = "/v1/recommendations"
+        b = dict(
+            id=str(uuid.uuid4()),
+            coin="SOL",
+            side="short",
+            reasoning="Test only",
+            timestamp=int(time.time()),
+            entry="100",
+            stop="101",
+            targets=["98", "96"],
+        )
+        self.assertEqual(c.get("/v1/account").status_code, 401)
+        self.assertEqual(c.post("/v1/signals", json=dict(b, size=1)).status_code, 401)
+        self.assertEqual(TestClient(app).post(endpoint, json=b).status_code, 401)
+        for invalid in [
+            dict(stop=99),
+            dict(timestamp=0),
+            dict(targets=[102]),
+            dict(size=1),
+        ]:
+            self.assertEqual(c.post(endpoint, json={**b, **invalid}).status_code, 422)
+        self.assertEqual(c.post(endpoint, json=b).status_code, 200)
+        self.assertEqual(c.post(endpoint, json=b).status_code, 409)
+        send.assert_called_once()
+        user, text = send.call_args.args
+        self.assertEqual(user, 7)
+        self.assertIn("TP2 96", text)
+        self.assertIn("Alert only", text)
+        self.assertEqual(self.m.recent("recommendation")[0]["id"], b["id"])
+        self.v.send.assert_not_called()
+
 
 class Additional(unittest.TestCase):
     def test_signed_wire_offline(self):

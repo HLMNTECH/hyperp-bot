@@ -3,6 +3,7 @@ import secrets
 import threading
 import time
 from contextlib import asynccontextmanager
+from datetime import datetime, UTC
 from decimal import Decimal
 from typing import Annotated, Literal
 from uuid import UUID
@@ -174,13 +175,47 @@ class Outcome(BaseModel):
 Amount = Annotated[Decimal, Field(gt=0, max_digits=18, decimal_places=8)]
 
 
-class Signal(Thesis):
+class Recommendation(Thesis):
     side: Literal["long", "short"]
     timestamp: int
-    size: Amount
     entry: Amount
     stop: Amount
     targets: list[Amount] = Field(min_length=1, max_length=6)
+
+
+class Signal(Recommendation):
+    size: Amount
+
+
+def alert_auth(authorization: str = Header("")):
+    token = os.getenv("GROK_ALERT_TOKEN", "")
+    if len(token) < 32 or not secrets.compare_digest(
+        authorization.encode(), ("Bearer " + token).encode()
+    ):
+        raise HTTPException(401)
+
+
+@app.post("/v1/recommendations", dependencies=[Depends(alert_auth)])
+def recommend(body: Recommendation):
+    validate_levels(body)
+    m = app.state.memory
+    if not m.record("recommendation", body.model_dump(mode="json"), str(body.id)):
+        raise HTTPException(409, "Duplicate recommendation")
+    stamp = datetime.fromtimestamp(body.timestamp, UTC).strftime(
+        "%Y-%m-%d %H:%M:%S UTC"
+    )
+    levels = "  ·  ".join(f"TP{i} {t}" for i, t in enumerate(body.targets, 1))
+    text = (
+        f"GROK  |  {body.coin}  {body.side.upper()}\n{stamp}\n"
+        f"Entry {body.entry}  ·  Stop {body.stop}\n{levels}\n\n"
+        f"{body.reasoning}\n\nAlert only · No order submitted"
+    )
+    try:
+        send(min(app.state.users), text)
+    except Exception:
+        m.record("event", {"alert_delivery_unverified": str(body.id)})
+        raise HTTPException(502, "Saved but delivery unverified")
+    return {"delivered": True}
 
 
 @api.post("/theses")
@@ -201,8 +236,7 @@ def outcome(body: Outcome):
     }
 
 
-@api.post("/signals")
-def signal(body: Signal):
+def validate_levels(body: Recommendation):
     if not 0 <= time.time() - body.timestamp < 120:
         raise HTTPException(422, "Stale or future signal")
     sign = 1 if body.side == "long" else -1
@@ -210,6 +244,11 @@ def signal(body: Signal):
         (t - body.entry) * sign <= 0 for t in body.targets
     ):
         raise HTTPException(422, "Invalid levels")
+
+
+@api.post("/signals")
+def signal(body: Signal):
+    validate_levels(body)
     m = app.state.memory
     with m.db() as db:
         row = db.execute(

@@ -64,3 +64,28 @@ Use Authorization: Bearer TOKEN on every /v1 route. JSON only. No signing creden
 ## Tests
 
 Set TEST_DATABASE_URL to an empty disposable PostgreSQL database, then run python -m unittest -v. Without that variable the database cases skip. Tests generate ephemeral keys in memory and mock exchange transport and Telegram. They do not validate venue connectivity. Docker and Railway require separate smoke tests.
+
+## Grok recommendation-only sender
+
+POST https://hyperp-bot-production.up.railway.app/v1/recommendations with Content-Type application/json and Authorization: Bearer <GROK_ALERT_TOKEN>. Configure a dedicated random secret of 32 bytes or more in both services' environment variables. Keep it distinct from GROK_TOKEN. Never send private keys, account credentials or Telegram tokens. This route is disabled until configured. It posts plain text to the private Telegram conversation of the lowest allowlisted user ID even while execution is paused. It never creates an order preview.
+
+Example Python sender for an existing bot (httpx). Call once per qualifying setup. Use a stable UUID per setup and its original UTC Unix timestamp in seconds. Keep the timestamp under 120 seconds old and never in the future. Use 1–6 targets, positive prices and up to 1500 characters of reasoning. Include the quote source and timeframe in the reasoning.
+
+```python
+import os
+import httpx
+
+def notify(setup_id, created_at, coin, side, entry, stop, targets, reasoning):
+    response = httpx.post(
+        "https://hyperp-bot-production.up.railway.app/v1/recommendations",
+        headers={"Authorization": "Bearer " + os.environ["GROK_ALERT_TOKEN"]},
+        json=dict(id=str(setup_id), timestamp=int(created_at), coin=coin,
+                  side=side, entry=str(entry), stop=str(stop),
+                  targets=list(map(str, targets)), reasoning=reasoning),
+        timeout=15,
+    )
+    response.raise_for_status()
+    return response.json()
+```
+
+Use long with stop below entry and all targets above, or short with stop above and targets below. Omit size and other fields. HTTP 200 confirms Telegram accepted the message. 401 means credentials missing or invalid, 422 invalid or stale setup, 409 duplicate, 502 stored but delivery uncertain. Do not regenerate IDs for retries. HYPE does not verify market data supplied by the sender.
