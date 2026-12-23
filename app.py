@@ -371,10 +371,16 @@ def collect_scan(end):
             c,k = pair
             try:
                 r = intelligence(client,'candles',coin=c,interval=k)
-                if r['status']=='current':
-                    return r['bars']
-            except Exception:
-                pass
+                bars=r['bars']
+                step={'15m':900,'1h':3600,'4h':14400,'1d':86400}[k]
+                # Short-listed markets may have fewer than 60 days of history.
+                n=60 if k=='15m' else 4
+                if (len(bars)>=n and bars[-1]['T']+1==end//step*step*1000
+                    and all(y['t']-x['t']==step*1000 for x,y in zip(bars[-n:],bars[-n+1:]))):
+                    return bars
+                print('Sniper gap',c,k,len(bars),flush=True)
+            except Exception as exc:
+                print('Sniper unavailable',c,k,type(exc).__name__,flush=True)
         pairs = [(c,k) for c in UNIVERSE for k in ('15m','1h','4h','1d')]
         with ThreadPoolExecutor(4) as pool:
             rows = dict(zip(pairs,pool.map(chart,pairs)))
@@ -403,7 +409,7 @@ def signal_event(old, valid, picks, end):
             return dict(old,phase='INVALIDATED',expires=0)
         return next((p for p in picks if p['key']==old['key'] and p['phase']=='RETEST'
                      and old['phase']=='ARMED'),None)
-    if len(valid)==len(UNIVERSE) and picks:
+    if picks and len(valid)==len(UNIVERSE):
         return max(picks,key=lambda z:z['score'])
 
 
