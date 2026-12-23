@@ -274,7 +274,7 @@ app.include_router(api)
 
 
 # Read-only mainnet research. No venue, execution or LLM calls.
-import time, os
+import time, os, json
 from datetime import datetime
 import httpx
 from concurrent.futures import ThreadPoolExecutor
@@ -288,10 +288,18 @@ def intelligence(client, name, **args):
     response = client.post(SOURCE, json={'jsonrpc':'2.0','id':1,'method':'tools/call',
         'params':{'name':name,'arguments':args}})
     response.raise_for_status()
-    reply = response.json()['result']
+    payload = response.json()
+    if 'error' in payload:
+        raise ValueError('MCP request rejected')
+    reply = payload['result']
     if reply.get('isError'):
         raise ValueError('upstream unavailable')
-    return reply['structuredContent']
+    data = reply.get('structuredContent')
+    if data is None:
+        data = json.loads(reply['content'][0]['text'])
+    if isinstance(data,dict) and list(data)==['result']:
+        data = data['result']
+    return data
 
 
 def thesis(c, bars, x, end):
@@ -451,5 +459,6 @@ def scanner(s,stop):
             if scan_once(s,end) or now-end>155:
                 last=end
         except Exception as exc:
-            print('Sniper fault',type(exc).__name__,getattr(getattr(exc,'response',None),'status_code',''),flush=True)
+            import traceback
+            print('Sniper fault',type(exc).__name__,traceback.extract_tb(exc.__traceback__)[-1].lineno,getattr(getattr(exc,'response',None),'status_code',''),flush=True)
         stop.wait(max(1,end+945-time.time()) if last==end else 45)
