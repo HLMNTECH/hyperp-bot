@@ -449,6 +449,13 @@ def scanner(s,stop):
             if chat['type']!='private' or chat['id']!=min(s.users):
                 print('Sniper paused: private chat required',flush=True)
                 return
+            try:
+                if time.time()<1797996300 and s.memory.record("sniper_test", {"kind":"delivery"}, "private-20261223T031238Z"):
+                    result=telegram("sendMessage",dict(chat_id=chat["id"], text="🔱 HYPER SNIPER · DELIVERY TEST\nYour private alert channel is connected. This is a test only. No trade signal or order."))
+                    if result.get("message_id") and result["chat"]["id"]==chat["id"]:
+                        print("Sniper delivery verified",result["message_id"],flush=True)
+            except Exception as err:
+                print("Sniper delivery error",type(err).__name__,flush=True)
             print('Sniper private route verified',flush=True)
             break
         except Exception as exc:
