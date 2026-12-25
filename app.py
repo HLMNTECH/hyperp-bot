@@ -869,6 +869,48 @@ def alert_text(e, end):
     return "\n".join(lines + ["No order."])
 
 
+def grok_wake(event, end, message):
+    """Best-effort notification after the existing per-phase journal claim."""
+    phase = event["phase"]
+    if phase not in ("ARMED", "TRIGGERED"):
+        return
+    url = os.getenv("GROK_WEBHOOK_URL", "").strip()
+    key = os.getenv("GROK_WEBHOOK_KEY", "").strip()
+    if not (url or key):
+        return
+    if not (key and url.startswith("https://")):
+        print("WARN Grok webhook requires HTTPS and key", flush=True)
+        return
+    payload = {
+        "event_id": f"{event['key']}:{phase}",
+        "closed_at": datetime.fromtimestamp(end, UTC).isoformat(),
+        "alert_only": True,
+        "alert": message,
+        **{k: event[k] for k in (
+            "coin", "side", "phase", "level", "invalid", "zone", "entry",
+            "stop", "tp1", "tp2", "rr", "daily", "label",
+        )},
+    }
+
+    def deliver():
+        # No redirects or automatic retries. An ambiguous timeout may have
+        # already started a billable run. Never log URLs, tokens or bodies.
+        try:
+            response = httpx.post(
+                url, headers={"Authorization": f"Bearer {key}"}, json=payload,
+                follow_redirects=False, timeout=5.0,
+            )
+            status = "accepted" if response.status_code == 200 else f"HTTP {response.status_code}"
+        except Exception:
+            status = "delivery unknown"
+        print(f"Grok wake {event['coin']} {phase} {status}", flush=True)
+
+    try:
+        threading.Thread(target=deliver, name="grok-wake", daemon=True).start()
+    except RuntimeError:
+        print("WARN Grok wake worker unavailable", flush=True)
+
+
 def scan_once(s, end):
     m = s.memory
     history = m.recent("sniper_sent", 200)
@@ -882,6 +924,7 @@ def scan_once(s, end):
         ref = e["key"] + e["phase"]
         msg = alert_text(e, end)
         if m.record("sniper_claim", e, ref):
+            grok_wake(e, end, msg)
             send(min(s.users), msg)
             m.record("sniper_sent", e, ref)
     # Only report a completed cycle, including idle ticks and exhausted retries.
