@@ -380,6 +380,12 @@ class PriceTests(unittest.TestCase):
 
 
 class ScannerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        env = patch.dict(os.environ, GROK_WEBHOOK_URL="", GROK_WEBHOOK_KEY="")
+        env.start()
+        cls.addClassCleanup(env.stop)
+
     end = 1800000000
 
     def setUp(self):
@@ -728,3 +734,43 @@ class ScannerTests(unittest.TestCase):
         e, rows = self.setup_follow()
         rows[-3]["v"] = 2000
         self.assertEqual(sniper.confirmation(e, rows, self.now), "WATCH")
+
+    @patch("app.httpx.post")
+    def test_grok_disabled_or_insecure(self, post):
+        e = self.pick()
+        for url, key in [("", ""), ("https://example.invalid", ""), ("http://example.invalid", "test")]:
+            with patch.dict(os.environ, GROK_WEBHOOK_URL=url, GROK_WEBHOOK_KEY=key):
+                with patch("app.threading.Thread") as thread:
+                    sniper.grok_wake(e, self.end, "alert")
+                    thread.assert_not_called()
+        post.assert_not_called()
+
+    @patch.dict(os.environ, GROK_WEBHOOK_URL="https://example.invalid/private", GROK_WEBHOOK_KEY="test-secret")
+    @patch("app.threading.Thread")
+    @patch("app.httpx.post")
+    @patch("app.send")
+    @patch("app.collect_scan")
+    @patch("builtins.print")
+    def test_grok_phases_and_failure_isolation(self, log, collect, send, post, thread):
+        thread.side_effect = lambda target, **kw: Mock(start=target)
+        post.side_effect = [TimeoutError("test-secret"), Mock(status_code=200)]
+        e = self.pick()
+        s = Mock(users={1})
+        s.memory.recent.return_value = []
+        for phase in ("ARMED", "WATCH", "TRIGGERED", "WATCH_ONLY", "INVALIDATED"):
+            item = dict(e, phase=phase)
+            collect.return_value = ({"BTC": True}, [item, item])
+            sniper.scan_once(s, self.end)
+        s.memory.record.return_value = False
+        collect.return_value = ({"BTC": True}, [e])
+        sniper.scan_once(s, self.end)
+        self.assertEqual(send.call_count, 5)
+        self.assertEqual(post.call_count, 2)
+        for call, phase in zip(post.call_args_list, ["ARMED", "TRIGGERED"]):
+            self.assertEqual(call.kwargs["headers"]["Authorization"], "Bearer test-secret")
+            self.assertFalse(call.kwargs["follow_redirects"])
+            self.assertEqual(call.kwargs["json"]["phase"], phase)
+            self.assertTrue(call.kwargs["json"]["alert_only"])
+        self.assertNotIn("test-secret", str(log.call_args_list))
+        self.assertNotIn("example.invalid", str(log.call_args_list))
+        s.venue.send.assert_not_called()
