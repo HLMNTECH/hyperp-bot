@@ -460,7 +460,7 @@ def plan_setup(coin, bars, i, j, d, shelf, wick):
         / 14
     )
     stop = wick - d * 0.1 * atr
-    if d * (day[high] - entry) < 0.004 * entry:
+    if 0 < d * (day[high] - entry) < 0.004 * entry:
         return
     ob = next(
         ([z["l"], z["h"]] for z in reversed(b[:-1]) if d * (z["c"] - z["o"]) < 0), None
@@ -638,6 +638,7 @@ def confirmation(e, bars, end):
     l, h = e["zone"]
     edge = l if d == 1 else h
     phase = "ARMED"
+    triggered = False
     stage = 0
     for i, z in enumerate(bars):
         if z["t"] < e["born"] * 1000:
@@ -662,10 +663,10 @@ def confirmation(e, bars, end):
             if body > 0 and body >= 1.5 * avg:
                 stage = 2
         elif stage == 2 and d * (z["c"] - swing) > 0:
-            if z["T"] + 1 == end * 1000:
-                return "TRIGGERED"
+            # Keep checking the next bar for invalidation before replaying a missed close.
+            triggered = end * 1000 - (z["T"] + 1) in (0, STEPS["5m"] * 1000)
             stage = 0
-    return phase
+    return "TRIGGERED" if triggered else phase
 
 
 def follow(e, rows, x, end):
@@ -872,9 +873,9 @@ def scan_once(s, end):
     m = s.memory
     history = m.recent("sniper_sent", 200)
     active = active_watches(history, end)
-    if end % 900 and not active:
-        return True
-    valid, picks = collect_scan(end, active)
+    full = end % 900 == 0
+    expected = set(UNIVERSE) if full else {e["coin"] for e in active}
+    valid, picks = collect_scan(end, active) if expected else ({}, [])
     for e in signal_event(history, picks):
         if not 0 <= time.time() - end < 130:
             break
@@ -883,8 +884,17 @@ def scan_once(s, end):
         if m.record("sniper_claim", e, ref):
             send(min(s.users), msg)
             m.record("sniper_sent", e, ref)
-    expected = set(UNIVERSE) if end % 900 == 0 else {e["coin"] for e in active}
-    return expected <= valid.keys()
+    # Only report a completed cycle, including idle ticks and exhausted retries.
+    if not expected <= valid.keys() and time.time() - end <= 100:
+        return False
+    stamp = datetime.fromtimestamp(end, UTC).strftime("%H:%MZ")
+    print(
+        f"INFO Sniper {stamp} {'15m' if full else '5m'} "
+        f"scanned={','.join(sorted(expected)) or '-'} valid={len(valid)}/{len(expected)} "
+        f"watches_checked={len(active)}",
+        flush=True,
+    )
+    return True
 
 
 def scanner(s, stop):
@@ -910,7 +920,7 @@ def scanner(s, stop):
             stop.wait(end + 25 - now)
             continue
         try:
-            if scan_once(s, end) or now - end > 100:
+            if scan_once(s, end):
                 last = end
         except Exception as exc:
             import traceback

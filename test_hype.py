@@ -464,11 +464,27 @@ class ScannerTests(unittest.TestCase):
             self.assertIn(label, msg)
         self.assertTrue(msg.endswith("No order."))
 
-    def test_mirrored_short(self):
+    def test_breakout_retests_beyond_day_edges(self):
+        self.bars["1d"][-1]["h"] = 99.8
+        self.bars["15m"][-12]["h"] = 106
+        long = self.pick()
+        self.assertGreater(long["entry"], long["pdh"])
+        self.assertEqual((long["tp1"], long["tp2"]), (106, 115))
+        self.mirror()
+        short = self.pick()
+        self.assertLess(short["entry"], short["pdl"])
+        self.assertEqual((short["tp1"], short["tp2"]), (94, 85))
+        self.bars["1d"][-1]["l"] = 99.8
+        self.assertIsNone(self.pick())
+
+    def mirror(self):
         for series in self.bars.values():
             for b in series:
                 b.update(o=200 - b["o"], c=200 - b["c"], h=200 - b["l"], l=200 - b["h"])
         self.tape["cvd_change"] = -70
+
+    def test_mirrored_short(self):
+        self.mirror()
         e = self.pick()
         self.assertEqual(
             (e["side"], e["label"], e["tp1"], e["tp2"]), ("SHORT", "UTAD", 90, 85)
@@ -615,8 +631,36 @@ class ScannerTests(unittest.TestCase):
         self.assertEqual(send.call_count, 2)
         s.venue.send.assert_not_called()
 
-    def test_no_late_replay(self):
+    @patch("builtins.print")
+    @patch("app.collect_scan")
+    def test_cycle_log(self, collect, log):
+        s = Mock(users={1})
+        s.memory.recent.return_value = []
+        self.assertTrue(sniper.scan_once(s, self.end + 300))
+        collect.assert_not_called()
+        self.assertIn("5m scanned=- valid=0/0 watches_checked=0", log.call_args.args[0])
+        log.reset_mock()
+        collect.return_value = ({"BTC": True}, [])
+        self.assertFalse(sniper.scan_once(s, self.end))
+        log.assert_not_called()
+        self.now += 90
+        self.assertTrue(sniper.scan_once(s, self.end))
+        log.assert_called_once()
+        self.assertIn("15m scanned=BTC", log.call_args.args[0])
+        self.assertIn("valid=1/5", log.call_args.args[0])
+
+    def test_one_bar_grace_only(self):
         e, rows = self.setup_follow()
+        self.now += 300
+        rows.append(dict(rows[-1], t=self.now * 1000 - 300000, T=self.now * 1000 - 1))
+        self.tape.update(start=self.now - 900, end_exclusive=self.now)
+        self.x["observed"] = self.now
+        event = sniper.follow(e, rows, self.x, self.now)
+        self.assertEqual(event["phase"], "TRIGGERED")
+        self.assertEqual(list(sniper.signal_event([event], [event])), [])
+        self.assertFalse(sniper.active_watches([event, e], self.now))
+        invalid = rows[:-1] + [dict(rows[-1], l=98)]
+        self.assertEqual(sniper.confirmation(e, invalid, self.now), "INVALIDATED")
         self.now += 300
         rows.append(dict(rows[-1], t=self.now * 1000 - 300000, T=self.now * 1000 - 1))
         self.assertEqual(sniper.confirmation(e, rows, self.now), "WATCH")
