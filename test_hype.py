@@ -2,6 +2,7 @@ import unittest, os, time, uuid
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock, patch
 from fastapi.testclient import TestClient
+import app as sniper
 from app import app
 from bot import handle
 from terminal import plan, Refused, Venue
@@ -376,3 +377,310 @@ class PriceTests(unittest.TestCase):
             {1},
         )
         self.assertIn("BTC mid 101", send.call_args.args[1])
+
+
+class ScannerTests(unittest.TestCase):
+    end = 1800000000
+
+    def setUp(self):
+        self.end = self.end // 86400 * 86400
+        clock = patch("app.time.time", side_effect=lambda: self.now + 25)
+        self.now = self.end
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.bars = {k: self.series(k, 65) for k in ("15m", "1h", "4h", "1d")}
+        for k in ("1h", "4h", "1d"):
+            self.bars[k][-4].update(c=99.1)
+        self.bars["1h"][-3]["h"] = 115
+        self.bars["1d"][-1].update(h=110, l=90)
+        a = self.bars["15m"]
+        a[-2].update(l=98.9, o=99.8, c=99.4)
+        a[-1].update(h=101, c=100.7, v=4000)
+        self.hl = {
+            "end_exclusive": self.end,
+            "oi": {"15m": {"change_pct": 0.1}, "1h": {"change_pct": 0.3}},
+        }
+        self.tape = dict(
+            start=self.end - 900,
+            end_exclusive=self.end,
+            cvd_change=70,
+            oi_change=20,
+            buy_pct=60,
+        )
+        self.x = dict(
+            summary={"closed_at": self.end},
+            observed=self.end + 22,
+            flow_15m=self.tape,
+            funding=0.00001,
+            watch_15m=dict(status="observed", fills_usd={}),
+            derivatives={
+                "markets": {
+                    "Hyperliquid": self.hl,
+                    "Binance": {
+                        "end_exclusive": self.end,
+                        "ratio": {"15m": {"ratio": 2}},
+                    },
+                }
+            },
+        )
+
+    def series(self, k, n):
+        ms = sniper.STEPS[k] * 1000
+        return [
+            dict(
+                t=self.now * 1000 - i * ms,
+                T=self.now * 1000 - (i - 1) * ms - 1,
+                o=99.4,
+                h=100,
+                l=99,
+                c=99.6,
+                v=2000,
+            )
+            for i in range(n, 0, -1)
+        ]
+
+    def pick(self):
+        return sniper.thesis("BTC", self.bars, self.x, self.end)
+
+    def test_card_and_stop(self):
+        e = self.pick()
+        self.assertEqual(
+            (e["phase"], e["label"], e["tp1"], e["tp2"]), ("ARMED", "SPRING", 110, 115)
+        )
+        self.assertLess(e["stop"], 98.9)
+        self.assertEqual(e["ob"], [98.9, 100])
+        msg = sniper.alert_text(e, self.end)
+        for label in (
+            "Stop",
+            "TP1",
+            "TP2",
+            "50/50",
+            "wallet flow unavailable",
+            "Crowding",
+            "Prior day",
+            "$300",
+            "$30",
+        ):
+            self.assertIn(label, msg)
+        self.assertTrue(msg.endswith("No order."))
+
+    def test_mirrored_short(self):
+        for series in self.bars.values():
+            for b in series:
+                b.update(o=200 - b["o"], c=200 - b["c"], h=200 - b["l"], l=200 - b["h"])
+        self.tape["cvd_change"] = -70
+        e = self.pick()
+        self.assertEqual(
+            (e["side"], e["label"], e["tp1"], e["tp2"]), ("SHORT", "UTAD", 90, 85)
+        )
+        self.assertGreater(e["stop"], 101.1)
+        self.x["funding"] = -0.000051
+        self.assertIsNone(self.pick())
+
+    def test_fee_mirror_margin_and_low_rr(self):
+        for d in (1, -1):
+            r = sniper.rr_gate(d, 100, 100 - d, 100 + 2 * d, 100 + 4 * d)
+            self.assertFalse(r["passes"])
+            self.assertAlmostEqual(
+                r["rr"], (3 - 0.00045 * (200 + 3 * d)) / (1 + 0.00045 * (200 - d))
+            )
+        r = sniper.rr_gate(1, 100, 99.99, 102, 104, 40)
+        self.assertEqual(r["margin"], 270)
+        self.assertLess(r["risk"], 30)
+        self.bars["1h"][-3]["h"] = 103
+        self.bars["1d"][-1]["h"] = 102
+        self.assertIsNone(self.pick())
+
+    def test_day_distance_funding_volume_wallet(self):
+        for obj, key, value in [
+            (self.bars["1d"][-1], "h", 100.3),
+            (self.x, "funding", 0.000051),
+            (self.x["watch_15m"], "fills_usd", {"a": {"sell_usd": 5}}),
+        ]:
+            before = obj[key]
+            obj[key] = value
+            self.assertIsNone(self.pick())
+            obj[key] = before
+        with patch.dict(os.environ, SNIPER_MIN_15M_USD="500000"):
+            self.assertIsNone(self.pick())
+        for b in self.bars["15m"][-21:-10]:
+            b["v"] = 3000
+        for b in self.bars["15m"][-10:-1]:
+            b["v"] = 200
+        self.assertIsNone(self.pick())
+
+    def test_tape_fallback_freshness_and_polarity(self):
+        for obj, key, value in [
+            (self.tape, "cvd_change", 0),
+            (self.tape, "oi_change", -1),
+            (self.hl["oi"]["15m"], "change_pct", 0),
+            (self.hl, "end_exclusive", self.end - 900),
+            (self.tape, "end_exclusive", self.end + 61),
+            (self.tape, "end_exclusive", self.end - 60),
+        ]:
+            old = obj[key]
+            obj[key] = value
+            self.assertIsNone(self.pick())
+            obj[key] = old
+        del self.hl["oi"]["15m"]
+        self.assertEqual(self.pick()["window"], "1h")
+
+    def test_countertrend_exception(self):
+        days = self.bars["1d"]
+        days[-3].update(c=101, h=102)
+        days[-2].update(c=100)
+        self.assertEqual(self.pick()["phase"], "ARMED")
+        self.bars["15m"][-16]["l"] = 98
+        self.assertEqual(self.pick()["phase"], "WATCH_ONLY")
+
+    def test_gap_and_fib(self):
+        a = self.bars["15m"]
+        a[-1].update(l=100.1, o=100.2)
+        self.assertAlmostEqual(self.pick()["entry"], 100.05)
+        self.assertEqual(sniper.gaps(a + [dict(a[-1], l=99)]), [])
+        f = sniper.fib(-1, 110, 100, [105], 94, [94])
+        self.assertTrue(f["match"] and f["exhausted"])
+        self.assertEqual(f["ext"][1], 95)
+
+    def setup_follow(self):
+        e = self.pick()
+        self.now += 900
+        self.tape.update(start=self.now - 900, end_exclusive=self.now)
+        self.hl["end_exclusive"] = self.x["summary"]["closed_at"] = self.now
+        self.x["observed"] = self.now
+        rows = self.series("5m", 40)
+        for z in rows:
+            z["v"] = 300
+        rows[-5]["h"] = 100.8
+        rows[-3].update(l=99.6, c=100, h=100.1, o=99.9)
+        rows[-2].update(o=100, l=99.97, c=100.6, h=100.7)
+        rows[-1].update(o=100.6, l=100.4, c=101, h=101)
+        return e, rows
+
+    def test_ordered_confirmation(self):
+        e, b = self.setup_follow()
+        self.assertEqual(sniper.follow(e, b, self.x, self.now)["phase"], "TRIGGERED")
+        self.tape["oi_change"] = -2
+        self.assertIsNone(sniper.follow(e, b, self.x, self.now))
+        b[-2]["o"] = 100.59
+        self.assertIsNone(sniper.follow(e, b, self.x, self.now))
+        self.tape["oi_change"] = 2
+        self.assertEqual(sniper.follow(e, b, self.x, self.now)["phase"], "WATCH")
+        b[-1]["l"] = 98
+        self.assertEqual(sniper.follow(e, b, self.x, self.now)["phase"], "INVALIDATED")
+
+    def test_five_minute_poll_and_live_bar(self):
+        e, b = self.setup_follow()
+        self.now -= 600
+        self.tape.update(start=self.now - 900, end_exclusive=self.now)
+        self.hl["end_exclusive"] = self.x["summary"]["closed_at"] = self.end
+        self.x["observed"] = self.now
+        client = Mock()
+        client.post.return_value.json.return_value = b
+        rows = sniper.five_minutes(client, "BTC", self.now)
+        self.assertEqual(len(rows), 38)
+        self.assertEqual(
+            client.post.call_args.kwargs["json"]["req"]["endTime"], self.now * 1000 - 1
+        )
+        self.assertEqual(sniper.follow(e, rows, self.x, self.now)["phase"], "WATCH")
+        self.hl["oi"]["15m"]["change_pct"] = -0.1
+        self.assertIsNone(sniper.follow(e, rows, self.x, self.now))
+        with self.assertRaises(ValueError):
+            sniper.closed(rows[:-1], "5m", self.now, 32)
+
+    def test_independent_watches(self):
+        e = self.pick()
+        sol = dict(e, coin="SOL", key="SOL-1")
+        short = dict(e, side="SHORT", key="BTC-S")
+        history = [dict(e, phase="INVALIDATED", expires=0), sol, short, e]
+        self.assertEqual(sniper.active_watches(history, self.end + 300), [sol, short])
+        fresh = dict(e, key="BTC-2")
+        trigger = dict(sol, phase="TRIGGERED")
+        self.assertEqual(
+            list(sniper.signal_event(history, [e, sol, fresh, trigger, trigger])),
+            [fresh, trigger],
+        )
+        self.assertFalse(sniper.active_watches(history, self.end + 3900))
+
+    @patch("app.send")
+    @patch("app.collect_scan")
+    def test_partial_universe_and_dedupe(self, collect, send):
+        e = self.pick()
+        sol = dict(e, coin="SOL", key="SOL-1")
+        collect.return_value = ({"BTC": True, "SOL": True}, [e, sol])
+        s = Mock(users={1})
+        s.memory.recent.side_effect = [[], [e, sol]]
+        for _ in range(2):
+            sniper.scan_once(s, self.end)
+        self.assertEqual(send.call_count, 2)
+        s.venue.send.assert_not_called()
+
+    def test_no_late_replay(self):
+        e, rows = self.setup_follow()
+        self.now += 300
+        rows.append(dict(rows[-1], t=self.now * 1000 - 300000, T=self.now * 1000 - 1))
+        self.assertEqual(sniper.confirmation(e, rows, self.now), "WATCH")
+
+    def test_opposing_gap_target(self):
+        a = self.bars["15m"]
+        a[-32].update(o=106, h=107, l=105, c=106)
+        a[-31].update(o=106, h=107, l=103, c=103)
+        a[-30].update(o=103, h=104, l=99, c=100)
+        e = self.pick()
+        self.assertEqual((e["tp1"], e["tp2"]), (104, 110))
+
+    @patch("app.send")
+    @patch("app.httpx.Client")
+    @patch("app.intelligence")
+    def test_end_to_end_scan(self, mcp, client, send):
+        history = []
+        s = Mock(users={1})
+        s.memory.recent.side_effect = lambda *args: list(history)
+
+        def record(kind, event, ref):
+            if kind == "sniper_sent":
+                history.insert(0, event)
+            return True
+
+        s.memory.record.side_effect = record
+
+        def source(_, name, **kw):
+            if name == "market_snapshot":
+                return {"BTC": self.x}
+            return {"bars": self.bars[kw["interval"]]}
+
+        mcp.side_effect = source
+        with patch("app.UNIVERSE", ("BTC",)):
+            self.assertTrue(sniper.scan_once(s, self.end))
+            _, rows = self.setup_follow()
+            direct = client.return_value.__enter__.return_value.post
+            direct.return_value.json.return_value = rows
+            for elapsed in (300, 600, 900):
+                self.now = self.end + elapsed
+                self.tape.update(start=self.now - 900, end_exclusive=self.now)
+                self.hl["end_exclusive"] = self.x["summary"]["closed_at"] = (
+                    self.now // 900 * 900
+                )
+                self.x["observed"] = self.now
+                if elapsed == 900:
+                    self.bars["15m"].append(
+                        dict(
+                            self.bars["15m"][-1],
+                            t=self.end * 1000,
+                            T=self.now * 1000 - 1,
+                        )
+                    )
+                self.assertTrue(sniper.scan_once(s, self.now))
+            self.assertEqual(
+                [e["phase"] for e in reversed(history)], ["ARMED", "WATCH", "TRIGGERED"]
+            )
+            self.assertEqual(send.call_count, 3)
+            self.assertEqual(direct.call_count, 3)
+            for call in direct.call_args_list:
+                self.assertEqual(call.args[0], "https://api.hyperliquid.xyz/info")
+                self.assertEqual(call.kwargs["json"]["type"], "candleSnapshot")
+
+    def test_heavy_retest_cannot_trigger(self):
+        e, rows = self.setup_follow()
+        rows[-3]["v"] = 2000
+        self.assertEqual(sniper.confirmation(e, rows, self.now), "WATCH")
