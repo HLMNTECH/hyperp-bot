@@ -774,3 +774,54 @@ class ScannerTests(unittest.TestCase):
         self.assertNotIn("test-secret", str(log.call_args_list))
         self.assertNotIn("example.invalid", str(log.call_args_list))
         s.venue.send.assert_not_called()
+
+
+class OpenMarketTests(unittest.TestCase):
+    def setUp(self):
+        env = patch.dict(os.environ, OPENMARKET_RELAY_TOKEN="z"*48,
+                         RAILWAY_PUBLIC_DOMAIN="hyperp.example",
+                         GROK_WEBHOOK_URL="https://example.invalid/wake",
+                         GROK_WEBHOOK_KEY="outbound")
+        env.start()
+        self.addCleanup(env.stop)
+        self.url = "/v1/openmarket?token=" + "z"*48
+        self.client = TestClient(app)
+        app.state.memory = Memory(os.environ["TEST_DATABASE_URL"], uuid.uuid4().hex)
+        post = patch("app.httpx.post", return_value=Mock(status_code=200))
+        self.post = post.start()
+        self.addCleanup(post.stop)
+
+    def test_reject(self):
+        for url in ("/v1/openmarket", "/v1/openmarket?token=no"):
+            self.assertEqual(self.client.post(url, content="SOL").status_code, 404)
+        for body, expected in [(b"", 400), (b"{", 400), (b"x"*16385, 413)]:
+            self.assertEqual(self.client.post(self.url, content=body).status_code, expected)
+        self.post.assert_not_called()
+
+    def test_relay(self):
+        data = {"symbol": "SOLUSDT", "price": 60.73, "phase": "TRIGGERED", "alert_only": False}
+        res = self.client.post(self.url, json=data)
+        self.assertTrue(res.json()["accepted"])
+        kw = self.post.call_args.kwargs
+        self.assertEqual(kw["headers"], {"Authorization": "Bearer outbound"})
+        self.assertFalse(kw["follow_redirects"])
+        self.assertEqual(kw["json"]["openmarket"], data)
+        self.assertTrue(kw["json"]["alert_only"])
+        self.assertEqual(kw["json"]["phase"], "OPENMARKET_ALERT")
+        self.assertTrue(self.client.post(self.url, json=data).json()["duplicate"])
+        self.post.assert_called_once()
+        self.client.post(self.url, content="SOLUSDT below 60.76")
+        self.assertEqual(self.post.call_args.kwargs["json"]["openmarket"], "SOLUSDT below 60.76")
+
+    def test_failure(self):
+        self.post.return_value.status_code = 401
+        self.assertEqual(self.client.post(self.url, content="SOL").status_code, 502)
+        self.post.side_effect = sniper.httpx.ReadTimeout("private")
+        self.assertEqual(self.client.post(self.url, content="SOL").status_code, 502)
+        self.assertEqual(self.client.post(self.url, content="SOL").status_code, 503)
+        self.assertEqual(self.post.call_count, 2)
+
+    def test_limit(self):
+        for n in range(12):
+            self.assertEqual(self.client.post(self.url, json={"n": n}).status_code, 200)
+        self.assertEqual(self.client.post(self.url, content="new").status_code, 429)
