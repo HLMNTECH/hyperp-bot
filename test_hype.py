@@ -723,7 +723,7 @@ class ScannerTests(unittest.TestCase):
         event = sniper.follow(e, rows, self.x, self.now)
         self.assertEqual(event["phase"], "TRIGGERED")
         self.assertEqual(list(sniper.signal_event([event], [event])), [])
-        self.assertFalse(sniper.active_watches([event, e], self.now))
+        self.assertEqual(sniper.active_watches([event, e], self.now), [event])
         invalid = rows[:-1] + [dict(rows[-1], l=98)]
         self.assertEqual(sniper.confirmation(e, invalid, self.now), "INVALIDATED")
         self.now += 300
@@ -885,3 +885,65 @@ class OpenMarketTests(unittest.TestCase):
         for n in range(12):
             self.assertEqual(self.client.post(self.url, json={"n": n}).status_code, 200)
         self.assertEqual(self.client.post(self.url, content="new").status_code, 429)
+
+class ReviewTests(unittest.TestCase):
+    def test_pressure_windows(self):
+        tape = dict(start=0, end_exclusive=900, buy=9, sell=1, cvd_change=8,
+                    oi_change=1, move_bps=2, possible_absorption="passive_selling", raw="private")
+        flow = sniper.review_flow({"flow_15m":tape, "flow_5m":tape}, 900)
+        self.assertEqual(list(flow), ["15m"])
+        self.assertNotIn("raw", flow["15m"])
+        self.assertEqual(flow["15m"]["possible_absorption"], "passive_selling")
+        self.assertFalse(sniper.review_flow({"flow_15m":tape}, 1200))
+
+    def test_break_required_both_sides(self):
+        for side in ("LONG", "SHORT"):
+            e = dict(side=side, born=0, coin="BTC", key="key", phase="TRIGGERED")
+            bars = [dict(h=h,l=l,c=c,t=0) for h,l,c in (
+                (3,1,2),(5,2,3),(3,2,3),(4,2,3),(3,1,2.5),(3,1,1.5))]
+            if side == "SHORT":
+                bars = [dict(h=10-z["l"],l=10-z["h"],c=10-z["c"],t=0) for z in bars]
+            self.assertIsNone(sniper.structure_failure(e,bars[:-1]))
+            self.assertTrue(sniper.structure_failure(e,bars))
+            invalid = dict(e,phase="INVALIDATED")
+            self.assertEqual(list(sniper.signal_event([e],[invalid,invalid])), [invalid])
+            self.assertFalse(list(sniper.signal_event([invalid,e],[e])))
+
+    @patch("bot.httpx.Client")
+    def test_journal_private_and_opt_in(self, client):
+        import bot
+        with patch.dict(os.environ, HL_JOURNAL_ADDRESS=""):
+            self.assertIn("off",bot.mainnet_journal())
+        with patch("bot.send") as send:
+            handle({"message":{"from":{"id":1},"chat":{"id":1,"type":"group"},"text":"/journal"}},None,None,{1})
+            send.assert_not_called()
+        client.assert_not_called()
+
+    @patch.dict(os.environ, HL_JOURNAL_ADDRESS="0x"+"1"*40)
+    @patch("bot.httpx.Client")
+    def test_journal_funding_and_fees(self, client):
+        import bot
+        now = int(time.time()*1000)-1000
+        post = client.return_value.__enter__.return_value.post
+        fill = dict(coin="SOL",time=now,closedPnl="10",fee="0.25",feeToken="USDC")
+        post.return_value.raise_for_status.return_value.json.side_effect = [
+            [fill, dict(fill,closedPnl="0",fee="0.15"),dict(fill,coin="@1")],
+            [dict(time=now,delta=dict(coin="SOL",usdc="-0.20"))], [fill]*500]
+        self.assertIn("Total net +9.4000",bot.mainnet_journal())
+        self.assertEqual([c.kwargs["json"]["type"] for c in post.call_args_list],
+                         ["userFillsByTime","userFunding"])
+        self.assertIn("withheld",bot.mainnet_journal())
+
+    @patch("app.time.time",return_value=925)
+    def test_pressure_warning(self, clock):
+        e = dict(key="one", phase="ARMED", coin="ZEC", side="LONG", born=600, zone=[99,101])
+        x = dict(observed=920, flow_5m=dict(start=600, end_exclusive=900, buy=90, sell=10,
+            cvd_change=80, oi_change=-22, move_bps=-3, possible_absorption="passive_selling"))
+        bars = [dict(l=99,h=100)]
+        w = sniper.pressure_warning(e,bars,x,900)
+        self.assertIn("Possible absorption",sniper.alert_text(w,900))
+        self.assertEqual(list(sniper.signal_event([e],[w,w])),[w])
+        invalid = dict(e, phase="INVALIDATED")
+        self.assertEqual(list(sniper.signal_event([e],[w,invalid])),[invalid])
+        self.assertIsNone(sniper.pressure_warning(dict(e,side="SHORT"),bars,x,900))
+        self.assertIsNone(sniper.pressure_warning(e,[dict(l=102,h=104)],x,900))
