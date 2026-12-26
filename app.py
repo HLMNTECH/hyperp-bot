@@ -276,12 +276,11 @@ app.include_router(api)
 # Read-only mainnet research. No venue, execution or LLM calls.
 import json
 from math import isfinite
-from statistics import median
 import httpx
 from concurrent.futures import ThreadPoolExecutor
 from zoneinfo import ZoneInfo
 
-UNIVERSE = ('BTC','ETH','SOL','ZEC','xyz:ANT')
+UNIVERSE = ('BTC','ETH','SOL','ZEC')
 SOURCE = 'https://hype-intelligence-production.up.railway.app/mcp'
 
 
@@ -409,7 +408,8 @@ def rr_gate(d, entry, stop, tp1, tp2, leverage=20):
     blended = sum(rewards) / (2 * risk)
     lev = min(20, leverage)
     # Keep 10% of cash outside the initial margin estimate.
-    qty = min(30 / risk, 270 * lev / entry)
+    fraction = (0.10 if blended >= 3 else 0.05 if blended >= 2 else 0) if rewards[0] > 0 else 0
+    qty = min(365 * fraction / risk, 365 * 0.9 * lev / entry)
     return dict(
         entry=entry,
         stop=stop,
@@ -421,7 +421,7 @@ def rr_gate(d, entry, stop, tp1, tp2, leverage=20):
         risk=qty * risk,
         leverage=lev,
         margin=qty * entry / lev,
-        passes=blended >= 3 and rewards[0] > 0,
+        passes=fraction == 0.10, fraction=fraction,
     )
 
 
@@ -460,8 +460,6 @@ def plan_setup(coin, bars, i, j, d, shelf, wick):
         / 14
     )
     stop = wick - d * 0.1 * atr
-    if 0 < d * (day[high] - entry) < 0.004 * entry:
-        return
     ob = next(
         ([z["l"], z["h"]] for z in reversed(b[:-1]) if d * (z["c"] - z["o"]) < 0), None
     )
@@ -470,26 +468,19 @@ def plan_setup(coin, bars, i, j, d, shelf, wick):
     shelves = [p for p in swings(b, d) if d * (p - b[-1]["c"]) > 0]
     htf = swings(bars["1h"], d) + swings(bars["4h"], d)
     edges = [l if d == 1 else h for side, l, h, _ in zones if side == -d]
-    targets = [p for p in edges + shelves + [day[high]] if d * (p - entry) > 0]
-    if not targets:
-        return
-    tp1 = min(targets, key=lambda p: d * p)
-    if d * (tp1 - b[-1]["c"]) <= 0:
-        return
-    tp2 = (
-        day[high]
-        if d * (day[high] - tp1) > 0
-        else min(
+    targets = [p for p in edges + shelves + [day[high]]
+               if d * (p - entry) > 0 and d * (p - b[-1]["c"]) > 0]
+    tp1 = min(targets, key=lambda p: d * p, default=None)
+    tp2 = None
+    if tp1 is not None:
+        tp2 = day[high] if d * (day[high] - tp1) > 0 else min(
             (p for p in htf if d * (p - tp1) > 0), key=lambda p: d * p, default=None
         )
-    )
-    if tp2 is None:
-        return
-    plan = rr_gate(
-        d, entry, stop, tp1, tp2, 20 if coin in ("BTC", "SOL", "ETH") else 10
-    )
-    if not plan or not plan["passes"]:
-        return
+    plan = tp2 and rr_gate(d, entry, stop, tp1, tp2, 20 if coin in ("BTC", "SOL", "ETH") else 10)
+    if not plan:
+        plan = dict(entry=entry, stop=stop, stop_pct=100 * abs(entry-stop)/entry,
+                    tp1=tp1, tp2=tp2, rr=None, fraction=0, passes=False)
+    plan["near_day"] = 0 < d * (day[high] - entry) < 0.004 * entry
     levels = fib(d, wick, peak, [shelf, entry], b[-1]["c"], targets)
     levels["prior"] = prior_extensions(b[:j], d)
     levels["exhausted"] = exhaustion(levels["prior"], d, b[-1]["c"], targets)
@@ -505,7 +496,11 @@ def plan_setup(coin, bars, i, j, d, shelf, wick):
     )
 
 
-def tape_check(x, end, d):
+def tape_check(x, end, d, rejected=None):
+    def reject(reason):
+        if rejected is not None:
+            rejected.append(reason)
+
     bar = end // 900 * 900
     tape = x["flow_15m"]
     now = time.time()
@@ -517,22 +512,23 @@ def tape_check(x, end, d):
         or not 0 <= now - finish < 130
         or finish - tape.get("start", finish - 900) != 900
     ):
-        return
-    markets = x["derivatives"]["markets"]
-    hl = markets["Hyperliquid"]
-    if hl.get("end_exclusive") != bar:
-        return
-    oi = hl["oi"]
-    window = "15m" if (oi.get("15m") or {}).get("change_pct") is not None else "1h"
-    change = num(oi[window]["change_pct"])
-    funding = num(x["funding"]) * 100
-    if (
-        d * num(tape["cvd_change"]) <= 0
-        or num(tape["oi_change"]) <= 0
-        or change <= 0
-        or d * funding > 0.005
-    ):
-        return
+        return reject("stale_flow")
+    if d * num(tape["cvd_change"]) <= 0:
+        return reject("cvd")
+    markets = (x.get("derivatives") or {}).get("markets") or {}
+    hl = markets.get("Hyperliquid") or {}
+    oi = (hl.get("oi") or {}) if hl.get("end_exclusive") == bar else {}
+    change = None
+    for window in ("15m", "1h"):
+        try:
+            change = num((oi.get(window) or {}).get("change_pct"))
+            break
+        except (ValueError, TypeError):
+            continue
+    try:
+        funding = num(x.get("funding")) * 100
+    except (ValueError, TypeError):
+        funding = None
     w = x.get("watch_15m") or {}
     fills = w.get("fills_usd") if w.get("status") == "observed" else None
     net = (
@@ -543,7 +539,7 @@ def tape_check(x, end, d):
         else None
     )
     if net is not None and d * net < 0:
-        return
+        return reject("wallet")
     bn = markets.get("Binance") or {}
     ratio = (
         ((bn.get("ratio") or {}).get("15m") or {}).get("ratio")
@@ -573,18 +569,31 @@ def thesis(c, bars, x, end):
         k: closed(bars[k], k, end, 60 if k == "15m" else 4)
         for k in ("15m", "1h", "4h", "1d")
     }
+    reasons = []
+    for age in range(4):
+        born = end - age * 900
+        frozen = {k: [z for z in rows if z["T"] < born * 1000] for k, rows in bars.items()}
+        if any(len(rows) < 4 for rows in frozen.values()):
+            reasons.append("history")
+            continue
+        result = candidate(c, frozen, bars["15m"][len(frozen["15m"]):], x, end, born)
+        if isinstance(result, dict):
+            return result
+        reasons.append(result)
+    print(f"INFO Sniper {c} rejected newest-first={','.join(reasons)}", flush=True)
+
+
+def candidate(c, bars, tail, x, end, born):
     b = bars["15m"]
     z = b[-1]
-    prior = [p["v"] for p in b[-21:-1]]
-    rv = 20 * z["v"] / max(sum(prior), 1e-12)
-    floor = num(os.getenv("SNIPER_MIN_15M_USD", "100000"))
-    if rv < 1.5 or z["v"] < 1.5 * median(prior) or z["v"] * z["c"] < floor:
-        return
+    rv = 20 * z["v"] / max(sum(p["v"] for p in b[-21:-1]), 1e-12)
+    if rv < 1.5:
+        return "volume"
     d = 1 if z["c"] > z["o"] else -1
     high, low = ("h", "l") if d == 1 else ("l", "h")
     shelf = d * max(d * p[high] for p in b[-5:-1])
-    if d * (z["c"] - shelf) <= 0:
-        return
+    if z["c"] == z["o"] or d * (z["c"] - shelf) <= 0:
+        return "no_break"
 
     def sweep(j, n):
         boundary = min(d * p[low] for p in b[j - n : j])
@@ -593,19 +602,33 @@ def thesis(c, bars, x, end):
     i = len(b) - 1
     swept = [j for j in range(i, i - 9, -1) if sweep(j, 8)]
     if not swept:
-        return
-    edge = next((j for j in swept if sweep(j, 24)), None)
+        return "no_sweep"
+    j = swept[0]
+    edge = j if sweep(j, 24) else None
     aligned = all(d * (bars[k][-1]["c"] - bars[k][-4]["c"]) > 0 for k in ("1h", "4h"))
     if not aligned and edge is None:
-        return
-    j = edge if edge is not None else swept[0]
+        return "trend"
     wick = d * min(d * p[low] for p in b[j:])
+    if any(d * (p["c"] - shelf) < 0 or d * (p[low] - wick) <= 0 for p in tail):
+        return "invalidated"
+    if tail and not any(d * (p[low] - shelf) <= shelf * .0015
+                        and p["v"] < z["v"] and d * (p["c"] - shelf) > 0 for p in tail):
+        return "no_retest"
     plan = plan_setup(c, bars, i, j, d, shelf, wick)
-    if not plan:
-        return
-    tape = tape_check(x, end, d)
+    if plan["tp1"] and any(d * (p[high] - plan["tp1"]) >= 0 for p in tail):
+        return "target_hit"
+    rejected = []
+    tape = tape_check(x, end, d, rejected)
     if not tape:
-        return
+        return rejected[0]
+    if tail:
+        levels = plan["fib"]
+        levels["exhausted"] = exhaustion(
+            levels["prior"] or levels["ext"], d, tail[-1]["c"],
+            [p for p in (plan["tp1"], plan["tp2"]) if p]
+        )
+    plan["volume_note"] = ("possible absorption" if abs(z["c"] - z["o"]) <=
+                           .35 * (z["h"] - z["l"]) else "expansion")
     bias = daily_bias(bars["1d"])
     side = "LONG" if d == 1 else "SHORT"
     label = (
@@ -613,7 +636,6 @@ def thesis(c, bars, x, end):
         if edge is not None
         else ("SOS" if d == 1 else "SOW")
     )
-    counter = bias == -d and edge is None
     return dict(
         plan,
         **tape,
@@ -624,9 +646,9 @@ def thesis(c, bars, x, end):
         rv=rv,
         daily={1: "up", -1: "down", 0: "flat"}[bias],
         label=label,
-        phase="WATCH_ONLY" if counter else "ARMED",
-        born=end,
-        expires=end + 3600,
+        phase="RETEST" if tail else "ARMED",
+        born=born,
+        expires=born + 3600,
         key=f"{c}-{side}-{z['t']}",
     )
 
@@ -674,13 +696,15 @@ def follow(e, rows, x, end):
     phase = confirmation(e, bars, end)
     if phase == "INVALIDATED":
         return dict(e, phase=phase, expires=0)
-    if phase == "ARMED" or phase == e["phase"]:
+    if phase == "ARMED" or phase == e["phase"] or (phase == "WATCH" and e["phase"] == "RETEST"):
         return
     d = 1 if e["side"] == "LONG" else -1
-    tape = tape_check(x, end, d)
+    rejected = []
+    tape = tape_check(x, end, d, rejected)
     if not tape:
+        print("INFO Sniper 5m rejected", e["coin"], phase, rejected[0], flush=True)
         return
-    if any(
+    if e["tp1"] and any(
         d * (z["h" if d == 1 else "l"] - e["tp1"]) >= 0
         for z in bars
         if z["t"] >= e["born"] * 1000
@@ -688,8 +712,11 @@ def follow(e, rows, x, end):
         return
     levels = e["fib"]
     exhausted = exhaustion(
-        levels["prior"] or levels["ext"], d, bars[-1]["c"], [e["tp1"], e["tp2"]]
+        levels["prior"] or levels["ext"], d, bars[-1]["c"], [p for p in (e["tp1"], e["tp2"]) if p]
     )
+    # Reprice previews on watches persisted before the risk tiers were introduced.
+    if "fraction" not in e and e["tp1"] and e["tp2"]:
+        e = dict(e, **(rr_gate(d, e["entry"], e["stop"], e["tp1"], e["tp2"], e["leverage"]) or {}))
     return dict(e, **tape, phase=phase, fib=dict(levels, exhausted=exhausted))
 
 
@@ -755,10 +782,8 @@ def collect_scan(end, active=()):
                 evaluate(thesis, c, bars, data, end)
             else:
                 valid.pop(c, None)
-        market = (data.get("derivatives") or {}).get("markets", {}).get("Hyperliquid")
         if (
             not data
-            or (market and market.get("end_exclusive") != end // 900 * 900)
             or (data.get("summary") or {}).get("closed_at") != end // 900 * 900
         ):
             valid.pop(c, None)
@@ -777,25 +802,29 @@ def active_watches(history, end):
     return [
         e
         for e in latest.values()
-        if e["phase"] in ("ARMED", "WATCH") and e["born"] < end <= e["expires"]
+        if e["coin"] in UNIVERSE and e["phase"] in ("ARMED", "WATCH", "RETEST") and e["born"] < end <= e["expires"]
     ]
 
 
 def signal_event(history, picks):
-    seen = {(e["key"], e["phase"]) for e in history}
-    # A new break supersedes an earlier watch on that side.
-    fresh = {
-        (p["coin"], p["side"])
-        for p in picks
-        if p["phase"] == "ARMED" and (p["key"], "ARMED") not in seen
-    }
+    rank = {"ARMED": 0, "WATCH_ONLY": 0, "WATCH": 1, "RETEST": 2, "TRIGGERED": 3, "INVALIDATED": 4}
+    def slot(e):
+        return e["coin"], e["side"]
+
+    # Select the most advanced phase for each break, then the newest break per side.
+    prior, best = {}, {}
+    for e in history:
+        if "born" in e:
+            prior.setdefault(slot(e), e)
     for e in picks:
-        if (e["coin"], e["side"]) in fresh and e["phase"] in ("WATCH", "TRIGGERED"):
+        old = prior.get(slot(e))
+        if old and (old["born"] > e["born"] or (old["key"] == e["key"] and
+                (rank[old["phase"]] >= 3 or rank[old["phase"]] >= rank[e["phase"]]))):
             continue
-        ref = e["key"], e["phase"]
-        if ref not in seen:
-            seen.add(ref)
-            yield e
+        current = best.get(slot(e))
+        if not current or (e["born"], rank[e["phase"]]) > (current["born"], rank[current["phase"]]):
+            best[slot(e)] = e
+    yield from best.values()
 
 
 def price(n):
@@ -809,6 +838,7 @@ def alert_text(e, end):
     phase = e["phase"]
     title = {
         "ARMED": "🔵 ARMED",
+        "RETEST": "🟠 RETEST",
         "WATCH": "🟡 WATCH",
         "WATCH_ONLY": "⚪ WATCH ONLY",
         "TRIGGERED": "🟢 TRIGGERED",
@@ -823,6 +853,7 @@ def alert_text(e, end):
         lines.append(
             {
                 "ARMED": "Waiting for a pullback.",
+                "RETEST": "Shelf held on lighter volume. Review the 5m.",
                 "WATCH": "Zone touched. Waiting for 5m confirmation.",
                 "WATCH_ONLY": "Against daily trend. No trigger.",
                 "TRIGGERED": "5m sweep, displacement and structure break confirmed.",
@@ -833,33 +864,42 @@ def alert_text(e, end):
             [
                 "",
                 f"Planned entry {price(e['entry'])} · Stop {price(e['stop'])} ({e['stop_pct']:.2f}%)",
-                f"TP1 {price(e['tp1'])} · TP2 {price(e['tp2'])} · {e['rr']:.2f}R net (50/50)",
-                f"$300 preview · $30 cap · {e['leverage']}× isolated",
-                f"≈ {e['qty']:.6g} {e['coin']} · margin ${e['margin']:.2f} · risk ${e['risk']:.2f}",
-                "",
-                f"{e['label']} · Daily {e['daily']} · Break {e['rv']:.1f}× volume",
+                " · ".join(f"TP{i} {price(tp) if tp else '—'}" for i, tp in enumerate((e["tp1"], e["tp2"]), 1)),
+                f"{e['label']} · Daily {e['daily']} · Break {e['rv']:.1f}× volume · {e.get('volume_note', '')}",
                 f"{'FVG' if e['fvg'] else 'Shelf zone'} {zone} · Shelf {price(e['level'])}",
                 f"Prior day H/L {price(e['pdh'])} / {price(e['pdl'])}",
             ]
         )
+        r = e["rr"]
+        fraction = e.get("fraction", 0)
+        reward = "Targets incomplete" if r is None else f"{r:.2f}R net (50/50)"
+        if fraction:
+            tier = "Full" if fraction == .10 else "Half"
+            lines[5:5] = [
+                f"{reward} · {tier} risk review",
+                f"$365 preview · {fraction:.0%} cap · {e['leverage']}× isolated",
+                f"≈ {e['qty']:.6g} {e['coin']} · margin ${e['margin']:.2f} · risk ${e['risk']:.2f}", ""
+            ]
+        else:
+            lines.insert(5, reward + " · Observation only")
+        if e.get("near_day"):
+            lines.append("⚠ Prior day level within 0.4%")
         if e["ob"]:
             lines.append("Order block " + "–".join(map(price, e["ob"])))
         if e["fib"]["match"]:
             lines.append("Fib aligns with entry zone")
         if e["fib"]["exhausted"]:
             lines.append("⚠ Extension into liquidity")
-        lines.extend(
-            [
-                "",
-                f"Buys {e['buy']:.1f}% · OI {e['oi']:+,.2f} · HL {e['window']} {e['change']:+.4g}%",
-                f"Funding {e['funding']:+.5f}%/hr · "
-                + (
-                    "wallet flow unavailable"
-                    if e["wallet"] is None
-                    else f"Wallets {e['wallet']:+,.0f} USD"
-                ),
-            ]
-        )
+        hl = "HL OI unavailable" if e["change"] is None else f"HL {e['window']} {e['change']:+.4g}%"
+        lines.extend(["", f"Buys {e['buy']:.1f}% · OI {e['oi']:+,.2f} · {hl}"])
+        if e["oi"] < 0 or (e["change"] or 0) < 0:
+            lines.append("⚠ LIQ/SQUEEZE · falling OI")
+        funding = e["funding"]
+        note = "Funding unavailable" if funding is None else f"Funding {funding:+.5f}%/hr"
+        if funding is not None and funding * (1 if e["side"] == "LONG" else -1) > .005:
+            note += " ⚠ crowded"
+        lines.append(note + " · " + ("wallet flow unavailable" if e["wallet"] is None
+                                    else f"Wallets {e['wallet']:+,.0f} USD"))
         if e["ratio"] is not None:
             r = float(e["ratio"])
             lines.append(
@@ -977,10 +1017,24 @@ async def openmarket(request: Request):
     return await run_in_threadpool(relay_market, app.state.memory, data, digest)
 
 
-def grok_wake(event, end, message):
+def reserve_wake(memory, coin, side):
+    # One atomic, durable reservation across restarts and overlapping workers.
+    with memory.db() as db:
+        return db.execute(
+            "insert into journal(account,kind,ref,data) values(%s,'grok_cooldown',%s,'{}') "
+            "on conflict(account,kind,ref) do update set created=now() "
+            "where journal.created <= now()-interval '30 minutes' returning seq",
+            (memory.a, f"{coin}:{side}"),
+        ).fetchone() is not None
+
+
+def grok_wake(event, end, message, memory):
     """Best-effort notification after the existing per-phase journal claim."""
     phase = event["phase"]
-    if phase not in ("ARMED", "TRIGGERED"):
+    if phase not in ("RETEST", "TRIGGERED"):
+        return
+    if (event.get("rr") or 0) < 2 or not event.get("fraction"):
+        print("INFO Grok skipped", event["coin"], phase, "reward", flush=True)
         return
     url = os.getenv("GROK_WEBHOOK_URL", "").strip()
     key = os.getenv("GROK_WEBHOOK_KEY", "").strip()
@@ -1014,8 +1068,11 @@ def grok_wake(event, end, message):
         print(f"Grok wake {event['coin']} {phase} {status}", flush=True)
 
     try:
+        if not reserve_wake(memory, event["coin"], event["side"]):
+            print("INFO Grok skipped", event["coin"], phase, "cooldown", flush=True)
+            return
         threading.Thread(target=deliver, name="grok-wake", daemon=True).start()
-    except RuntimeError:
+    except Exception:
         print("WARN Grok wake worker unavailable", flush=True)
 
 
@@ -1032,7 +1089,7 @@ def scan_once(s, end):
         ref = e["key"] + e["phase"]
         msg = alert_text(e, end)
         if m.record("sniper_claim", e, ref):
-            grok_wake(e, end, msg)
+            grok_wake(e, end, msg, m)
             send(min(s.users), msg)
             m.record("sniper_sent", e, ref)
     # Only report a completed cycle, including idle ticks and exhausted retries.
