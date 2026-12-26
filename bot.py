@@ -1,4 +1,5 @@
 import json
+import re
 import os
 import time
 from decimal import Decimal as D
@@ -9,6 +10,7 @@ from memory import enabled
 from terminal import Refused, require
 
 HELP = """HYPE · TESTNET · base asset units
+/journal · mainnet read-only, last 24h
 /balance /positions /price BTC /orders /history /pnl
 /long BTC size [limit]  /short BTC size [limit]
 /leverage BTC multiplier (isolated)
@@ -38,6 +40,50 @@ def telegram(method, payload):
     return r["result"]
 
 
+def mainnet_journal():
+    """Private, on-demand report. Never use the testnet signer or relay data to Grok."""
+    address = os.getenv("HL_JOURNAL_ADDRESS", "").strip()
+    if not re.fullmatch(r"0x[0-9a-fA-F]{40}", address):
+        return "Journal off. Set HL_JOURNAL_ADDRESS to a public mainnet address."
+    end = int(time.time() * 1000)
+    start = end - 86400000
+    totals = {}
+    with httpx.Client(timeout=5, trust_env=False) as client:
+        for kind in ("userFillsByTime", "userFunding"):
+            response = client.post("https://api.hyperliquid.xyz/info", json={
+                "type": kind, "user": address, "startTime": start, "endTime": end
+            })
+            rows = response.raise_for_status().json()
+            if not isinstance(rows, list) or len(rows) >= 500:
+                return "Journal incomplete. Response limit or data issue. Totals withheld."
+            for row in rows:
+                if not start <= int(row["time"]) < end:
+                    continue
+                funding = kind == "userFunding"
+                item = row["delta"] if funding else row
+                coin = item["coin"]
+                if coin not in ("BTC", "ETH", "SOL", "ZEC"):
+                    continue
+                values = totals.setdefault(coin, [D(0), D(0), D(0), 0])
+                if funding:
+                    values[2] += D(item["usdc"])
+                else:
+                    if item["feeToken"].strip() != "USDC":
+                        return "Journal incomplete. Non-USDC fee. Totals withheld."
+                    values[0] += D(item["closedPnl"])
+                    values[1] += D(item["fee"])
+                    values[3] += 1
+    lines = ["Mainnet · 24h · USDC", "BTC / ETH / SOL / ZEC · realized only"]
+    total = D(0)
+    for coin, (gross, fees, funding, count) in sorted(totals.items()):
+        net = gross - fees + funding
+        total += net
+        lines.extend([f"{coin} · {count} fills · net {net:+.4f}",
+                      f"Gross {gross:+.4f} · fees {fees:.4f} · funding {funding:+.4f}"])
+    lines.append(f"Total net {total:+.4f}" if totals else "No fills or funding returned.")
+    return "\n".join(lines)
+
+
 def handle(update, v, m, users):
     cb = update.get("callback_query")
     msg = cb.get("message", {}) if cb else update.get("message", {})
@@ -60,6 +106,14 @@ def handle(update, v, m, users):
         if not raw.startswith("/"):
             return
         cmd, *a = raw[1:].split()
+        if cmd == "journal" and not cb:
+            if len(users) != 1 or a:
+                return send(uid, "Journal requires a single private recipient and no arguments.")
+            try:
+                report = mainnet_journal()
+            except Exception:
+                report = "Journal unavailable. Totals withheld."
+            return send(uid, report)
         if cmd == "confirm" and cb:
             return send(uid, m.confirm(uid, a[0], v))
         if cmd == "start":
