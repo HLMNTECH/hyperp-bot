@@ -496,6 +496,27 @@ def plan_setup(coin, bars, i, j, d, shelf, wick):
     )
 
 
+def review_flow(x, end):
+    """Only pass aligned completed windows and selected numbers through the webhook."""
+    result = {}
+    for minutes in (5, 15, 60):
+        row = x.get(f"flow_{minutes}m") or {}
+        try:
+            if row["end_exclusive"] != end or row["start"] != end - minutes * 60:
+                continue
+            result[f"{minutes}m"] = {k: num(row[k]) for k in
+                                     ("buy", "sell", "cvd_change", "oi_change")}
+            move = row.get("move_bps")
+            tag = row.get("possible_absorption")
+            if move is not None:
+                result[f"{minutes}m"]["move_bps"] = num(move)
+                if tag in ("passive_selling", "passive_buying"):
+                    result[f"{minutes}m"]["possible_absorption"] = tag
+        except (KeyError, ValueError, TypeError):
+            continue
+    return result
+
+
 def tape_check(x, end, d, rejected=None):
     def reject(reason):
         if rejected is not None:
@@ -551,6 +572,7 @@ def tape_check(x, end, d, rejected=None):
     except (ValueError, TypeError):
         ratio = None
     return dict(
+        flow=review_flow(x, end),
         oi=num(tape["oi_change"]),
         buy=num(tape["buy_pct"]),
         change=change,
@@ -691,11 +713,38 @@ def confirmation(e, bars, end):
     return "TRIGGERED" if triggered else phase
 
 
+def structure_failure(e, bars):
+    """A lower high plus support loss, or higher low plus resistance loss."""
+    d = 1 if e["side"] == "LONG" else -1
+    high, low = ("h", "l") if d == 1 else ("l", "h")
+    post = [b for b in bars if b["t"] >= e["born"] * 1000]
+    # Last two confirmed local highs (lows for shorts) and their intervening pivot.
+    previous = None
+    for i in range(1, len(post)-1):
+        peak = d * post[i][high]
+        if peak <= d * post[i-1][high] or peak < d * post[i+1][high]:
+            continue
+        if previous is not None and peak < d * post[previous][high]:
+            floor = min(d * b[low] for b in post[previous+1:i])
+            for b in post[i+1:]:
+                if d * b[high] > peak:
+                    break
+                if d * b["c"] < floor:
+                    pattern = "lower high and support loss" if d == 1 else "higher low and resistance break"
+                    return f"5m {pattern} at {price(d * floor)}."
+        previous = i
+
+
 def follow(e, rows, x, end):
     bars = closed(rows, "5m", end, 32)
     phase = confirmation(e, bars, end)
     if phase == "INVALIDATED":
         return dict(e, phase=phase, expires=0)
+    reason = structure_failure(e, bars)
+    if reason:
+        return dict(e, phase="INVALIDATED", reason=reason, expires=0)
+    if e["phase"] == "TRIGGERED":
+        return
     if phase == "ARMED" or phase == e["phase"] or (phase == "WATCH" and e["phase"] == "RETEST"):
         return
     d = 1 if e["side"] == "LONG" else -1
@@ -718,6 +767,19 @@ def follow(e, rows, x, end):
     if "fraction" not in e and e["tp1"] and e["tp2"]:
         e = dict(e, **(rr_gate(d, e["entry"], e["stop"], e["tp1"], e["tp2"], e["leverage"]) or {}))
     return dict(e, **tape, phase=phase, fib=dict(levels, exhausted=exhausted))
+
+
+def pressure_warning(e, bars, data, end):
+    """Warn even if opposing CVD prevents a phase change. Never advance the watch."""
+    row = review_flow(data, end).get("5m", {})
+    expected = "passive_selling" if e["side"] == "LONG" else "passive_buying"
+    if row.get("possible_absorption") != expected or end <= e["born"]:
+        return
+    if not 0 <= time.time() - data.get("observed", 0) <= 25:
+        return
+    lo, hi = e["zone"]
+    if bars[-1]["l"] <= hi and bars[-1]["h"] >= lo:
+        return dict(e, phase="PRESSURE", flow={"5m": row})
 
 
 def collect_scan(end, active=()):
@@ -750,7 +812,12 @@ def collect_scan(end, active=()):
             pairs.extend((c, k) for c in universe for k in ("15m", "1h", "4h", "1d"))
         with ThreadPoolExecutor(5) as pool:
             rows = dict(zip(pairs, pool.map(chart, pairs)))
-        snap = intelligence(client, "market_snapshot")
+        try:
+            snap = intelligence(client, "market_snapshot")
+        except Exception as exc:
+            # Direct 5m structural invalidation must survive an intelligence outage.
+            print("Sniper snapshot unavailable", type(exc).__name__, flush=True)
+            snap = {}
     for c in universe:
         data = snap.get(c) or {}
 
@@ -774,6 +841,7 @@ def collect_scan(end, active=()):
             if e["coin"] == c:
                 if rows[c, "5m"]:
                     evaluate(follow, e, rows[c, "5m"], data, end)
+                    evaluate(pressure_warning, e, rows[c, "5m"], data, end)
                 else:
                     valid.pop(c, None)
         if end % 900 == 0:
@@ -802,7 +870,7 @@ def active_watches(history, end):
     return [
         e
         for e in latest.values()
-        if e["coin"] in UNIVERSE and e["phase"] in ("ARMED", "WATCH", "RETEST") and e["born"] < end <= e["expires"]
+        if e["coin"] in UNIVERSE and e["phase"] in ("ARMED", "WATCH", "RETEST", "TRIGGERED") and e["born"] < end <= e["expires"]
     ]
 
 
@@ -816,15 +884,23 @@ def signal_event(history, picks):
     for e in history:
         if "born" in e:
             prior.setdefault(slot(e), e)
+    warnings = {}
     for e in picks:
+        if e["phase"] == "PRESSURE":
+            warnings[e["key"]] = e
+            continue
         old = prior.get(slot(e))
         if old and (old["born"] > e["born"] or (old["key"] == e["key"] and
-                (rank[old["phase"]] >= 3 or rank[old["phase"]] >= rank[e["phase"]]))):
+                (rank[old["phase"]] >= rank[e["phase"]]))):
             continue
         current = best.get(slot(e))
         if not current or (e["born"], rank[e["phase"]]) > (current["born"], rank[current["phase"]]):
             best[slot(e)] = e
     yield from best.values()
+    # An ordinary alert already includes the pressure reading. No second notification.
+    for e in warnings.values():
+        if slot(e) not in best:
+            yield e
 
 
 def price(n):
@@ -836,6 +912,11 @@ def alert_text(e, end):
         "%H:%M ET"
     )
     phase = e["phase"]
+    if phase == "PRESSURE":
+        row = e["flow"]["5m"]
+        return (f"⚠ Possible absorption · {e['coin']} {e['side']} · {stamp}\n"
+                f"5m at entry zone · Δ {row['cvd_change']:+.3f} · {row['move_bps']:+.1f} bp\n"
+                "Review pending entry. No order canceled. No order.")
     title = {
         "ARMED": "🔵 ARMED",
         "RETEST": "🟠 RETEST",
@@ -847,7 +928,7 @@ def alert_text(e, end):
     lines = [f"{title} · {e['coin']} {e['side']} · {stamp}"]
     if phase == "INVALIDATED":
         lines.append(
-            f"Discard setup. Shelf {price(e['level'])} or swing {price(e['invalid'])} failed."
+            "Discard setup. " + e.get("reason", f"Shelf {price(e['level'])} or swing {price(e['invalid'])} failed.")
         )
     else:
         lines.append(
@@ -900,6 +981,17 @@ def alert_text(e, end):
             note += " ⚠ crowded"
         lines.append(note + " · " + ("wallet flow unavailable" if e["wallet"] is None
                                     else f"Wallets {e['wallet']:+,.0f} USD"))
+        for window in ("5m", "15m", "60m"):
+            row = e.get("flow", {}).get(window)
+            if not row:
+                lines.append(f"{window} flow unavailable")
+                continue
+            move = f" · {row['move_bps']:+.1f} bp" if "move_bps" in row else ""
+            lines.append(f"{window} B {row['buy']:,.3f} / S {row['sell']:,.3f} · Δ {row['cvd_change']:+,.3f}{move}")
+            tag = row.get("possible_absorption")
+            if tag:
+                who = "Sellers absorbing buys" if tag == "passive_selling" else "Buyers absorbing sells"
+                lines.append(f"⚠ {who}? Check price response.")
         if e["ratio"] is not None:
             r = float(e["ratio"])
             lines.append(
@@ -1048,6 +1140,7 @@ def grok_wake(event, end, message, memory):
         "closed_at": datetime.fromtimestamp(end, UTC).isoformat(),
         "alert_only": True,
         "alert": message,
+        "flow": event.get("flow", {}),
         **{k: event[k] for k in (
             "coin", "side", "phase", "level", "invalid", "zone", "entry",
             "stop", "tp1", "tp2", "rr", "daily", "label",
@@ -1091,7 +1184,7 @@ def scan_once(s, end):
         if m.record("sniper_claim", e, ref):
             grok_wake(e, end, msg, m)
             send(min(s.users), msg)
-            m.record("sniper_sent", e, ref)
+            m.record("sniper_warning" if e["phase"] == "PRESSURE" else "sniper_sent", e, ref)
     # Only report a completed cycle, including idle ticks and exhausted retries.
     if not expected <= valid.keys() and time.time() - end <= 100:
         return False
