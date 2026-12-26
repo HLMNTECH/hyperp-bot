@@ -113,6 +113,23 @@ class Rules(unittest.TestCase):
     os.getenv("TEST_DATABASE_URL"), "Set TEST_DATABASE_URL to disposable PostgreSQL"
 )
 class Database(unittest.TestCase):
+    @patch.dict(os.environ, GROK_WEBHOOK_URL="https://example.invalid", GROK_WEBHOOK_KEY="test")
+    @patch("app.threading.Thread")
+    def test_wake_budget(self, thread):
+        e = dict.fromkeys("level invalid zone entry stop tp1 tp2 daily label".split())
+        e.update(coin="BTC", side="LONG", phase="RETEST", key="one", rr=1.99, fraction=0)
+        sniper.grok_wake(e, 900, "alert", self.m)
+        thread.assert_not_called()
+        e.update(rr=2, fraction=.05)
+        sniper.grok_wake(e, 900, "alert", self.m)
+        sniper.grok_wake(dict(e, phase="TRIGGERED"), 1200, "alert", self.m)
+        self.assertEqual(thread.call_count, 1)
+        self.assertTrue(sniper.reserve_wake(self.m, "BTC", "SHORT"))
+        self.assertTrue(sniper.reserve_wake(self.m, "ETH", "LONG"))
+        with self.m.db() as db:
+            db.execute("update journal set created=now()-interval '30 minutes' where account=%s", (self.m.a,))
+        self.assertTrue(sniper.reserve_wake(self.m, "BTC", "LONG"))
+
     def setUp(self):
         self.m = Memory(os.environ["TEST_DATABASE_URL"], uuid.uuid4().hex)
         self.v = Mock()
@@ -464,8 +481,8 @@ class ScannerTests(unittest.TestCase):
             "wallet flow unavailable",
             "Crowding",
             "Prior day",
-            "$300",
-            "$30",
+            "$365",
+            "$36.50",
         ):
             self.assertIn(label, msg)
         self.assertTrue(msg.endswith("No order."))
@@ -481,7 +498,7 @@ class ScannerTests(unittest.TestCase):
         self.assertLess(short["entry"], short["pdl"])
         self.assertEqual((short["tp1"], short["tp2"]), (94, 85))
         self.bars["1d"][-1]["l"] = 99.8
-        self.assertIsNone(self.pick())
+        self.assertTrue(self.pick()["near_day"])
 
     def mirror(self):
         for series in self.bars.values():
@@ -497,7 +514,7 @@ class ScannerTests(unittest.TestCase):
         )
         self.assertGreater(e["stop"], 101.1)
         self.x["funding"] = -0.000051
-        self.assertIsNone(self.pick())
+        self.assertIn("crowded", sniper.alert_text(self.pick(), self.end))
 
     def test_fee_mirror_margin_and_low_rr(self):
         for d in (1, -1):
@@ -507,36 +524,75 @@ class ScannerTests(unittest.TestCase):
                 r["rr"], (3 - 0.00045 * (200 + 3 * d)) / (1 + 0.00045 * (200 - d))
             )
         r = sniper.rr_gate(1, 100, 99.99, 102, 104, 40)
-        self.assertEqual(r["margin"], 270)
-        self.assertLess(r["risk"], 30)
+        self.assertEqual(r["margin"], 328.5)
+        self.assertLess(r["risk"], 36.5)
         self.bars["1h"][-3]["h"] = 103
         self.bars["1d"][-1]["h"] = 102
-        self.assertIsNone(self.pick())
+        self.assertEqual(self.pick()["fraction"], 0)
+        self.assertLess(self.pick()["rr"], 2)
+        self.bars["1h"][-3]["h"] = 105
+        self.assertEqual(self.pick()["fraction"], .05)
+        self.assertAlmostEqual(self.pick()["risk"], 18.25)
 
     def test_day_distance_funding_volume_wallet(self):
-        for obj, key, value in [
-            (self.bars["1d"][-1], "h", 100.3),
-            (self.x, "funding", 0.000051),
-            (self.x["watch_15m"], "fills_usd", {"a": {"sell_usd": 5}}),
-        ]:
-            before = obj[key]
-            obj[key] = value
-            self.assertIsNone(self.pick())
-            obj[key] = before
-        with patch.dict(os.environ, SNIPER_MIN_15M_USD="500000"):
-            self.assertIsNone(self.pick())
-        for b in self.bars["15m"][-21:-10]:
-            b["v"] = 3000
-        for b in self.bars["15m"][-10:-1]:
-            b["v"] = 200
+        self.bars["1d"][-1]["h"] = 100.3
+        self.x["funding"] = .000051
+        e = self.pick()
+        self.assertTrue(e["near_day"])
+        self.assertIsNone(e["rr"])
+        self.assertIn("Targets incomplete", sniper.alert_text(e, self.end))
+        self.x["watch_15m"]["fills_usd"] = {"a": {"sell_usd": 5}}
         self.assertIsNone(self.pick())
+        self.x["watch_15m"]["fills_usd"] = {}
+        for b in self.bars["15m"][-21:-10]:
+            b["v"] = 30
+        for b in self.bars["15m"][-10:-1]:
+            b["v"] = 2
+        self.bars["15m"][-1].update(v=40, o=100.5)
+        self.assertIn("possible absorption", self.pick()["volume_note"])
+        self.bars["15m"][-1]["v"] = 20
+        self.assertIsNone(self.pick())
+
+    def test_four_closed_bars(self):
+        self.now += 2700
+        self.tape.update(start=self.now - 900, end_exclusive=self.now, oi_change=-20)
+        self.x["summary"]["closed_at"] = self.x["observed"] = self.now
+        tail = self.series("15m", 3)
+        for z in tail:
+            z.update(l=99.98, c=100.15, o=100.2, h=100.3, v=600)
+        self.bars["15m"].extend(tail)
+        def scan():
+            return sniper.thesis("BTC", self.bars, self.x, self.now)
+        e = scan()
+        self.assertEqual((e["phase"], e["born"]), ("RETEST", self.end))
+        self.assertIn("LIQ/SQUEEZE", sniper.alert_text(e, self.now))
+        tail[0]["l"] = 98
+        self.assertIsNone(scan())
+        tail[0]["l"] = 99.98
+        for z in tail:
+            z["v"] = 4000
+        self.assertIsNone(scan())
+        self.now += 900
+        self.bars["15m"].append(dict(self.series("15m", 1)[0], l=100, h=101, o=100, c=100.5))
+        for k in ("1h",):
+            self.bars[k].extend(self.series(k, 1))
+        self.tape.update(start=self.now - 900, end_exclusive=self.now)
+        self.x["summary"]["closed_at"] = self.x["observed"] = self.now
+        self.assertIsNone(scan())
+
+    def test_retest_phase_order(self):
+        e = self.pick()
+        retest = dict(e, phase="RETEST")
+        trigger = dict(e, phase="TRIGGERED")
+        self.assertEqual(sniper.active_watches([retest, e], self.end+300), [retest])
+        self.assertEqual(list(sniper.signal_event([e], [trigger, retest])), [trigger])
+        self.assertEqual(list(sniper.signal_event([trigger], [retest])), [])
+        self.assertEqual(list(sniper.signal_event([retest], [dict(e, phase="WATCH")])), [])
+        self.assertEqual(list(sniper.signal_event([dict(e, born=self.end+900)], [retest])), [])
 
     def test_tape_fallback_freshness_and_polarity(self):
         for obj, key, value in [
             (self.tape, "cvd_change", 0),
-            (self.tape, "oi_change", -1),
-            (self.hl["oi"]["15m"], "change_pct", 0),
-            (self.hl, "end_exclusive", self.end - 900),
             (self.tape, "end_exclusive", self.end + 61),
             (self.tape, "end_exclusive", self.end - 60),
         ]:
@@ -544,6 +600,9 @@ class ScannerTests(unittest.TestCase):
             obj[key] = value
             self.assertIsNone(self.pick())
             obj[key] = old
+        self.hl["end_exclusive"] -= 900
+        self.assertIsNone(self.pick()["change"])
+        self.hl["end_exclusive"] += 900
         del self.hl["oi"]["15m"]
         self.assertEqual(self.pick()["window"], "1h")
 
@@ -553,7 +612,7 @@ class ScannerTests(unittest.TestCase):
         days[-2].update(c=100)
         self.assertEqual(self.pick()["phase"], "ARMED")
         self.bars["15m"][-16]["l"] = 98
-        self.assertEqual(self.pick()["phase"], "WATCH_ONLY")
+        self.assertEqual(self.pick()["phase"], "ARMED")
 
     def test_gap_and_fib(self):
         a = self.bars["15m"]
@@ -583,9 +642,9 @@ class ScannerTests(unittest.TestCase):
         e, b = self.setup_follow()
         self.assertEqual(sniper.follow(e, b, self.x, self.now)["phase"], "TRIGGERED")
         self.tape["oi_change"] = -2
-        self.assertIsNone(sniper.follow(e, b, self.x, self.now))
+        self.assertEqual(sniper.follow(e, b, self.x, self.now)["phase"], "TRIGGERED")
         b[-2]["o"] = 100.59
-        self.assertIsNone(sniper.follow(e, b, self.x, self.now))
+        self.assertEqual(sniper.follow(e, b, self.x, self.now)["phase"], "WATCH")
         self.tape["oi_change"] = 2
         self.assertEqual(sniper.follow(e, b, self.x, self.now)["phase"], "WATCH")
         b[-1]["l"] = 98
@@ -606,7 +665,7 @@ class ScannerTests(unittest.TestCase):
         )
         self.assertEqual(sniper.follow(e, rows, self.x, self.now)["phase"], "WATCH")
         self.hl["oi"]["15m"]["change_pct"] = -0.1
-        self.assertIsNone(sniper.follow(e, rows, self.x, self.now))
+        self.assertEqual(sniper.follow(e, rows, self.x, self.now)["change"], -.1)
         with self.assertRaises(ValueError):
             sniper.closed(rows[:-1], "5m", self.now, 32)
 
@@ -653,7 +712,7 @@ class ScannerTests(unittest.TestCase):
         self.assertTrue(sniper.scan_once(s, self.end))
         log.assert_called_once()
         self.assertIn("15m scanned=BTC", log.call_args.args[0])
-        self.assertIn("valid=1/5", log.call_args.args[0])
+        self.assertIn("valid=1/4", log.call_args.args[0])
 
     def test_one_bar_grace_only(self):
         e, rows = self.setup_follow()
@@ -741,7 +800,7 @@ class ScannerTests(unittest.TestCase):
         for url, key in [("", ""), ("https://example.invalid", ""), ("http://example.invalid", "test")]:
             with patch.dict(os.environ, GROK_WEBHOOK_URL=url, GROK_WEBHOOK_KEY=key):
                 with patch("app.threading.Thread") as thread:
-                    sniper.grok_wake(e, self.end, "alert")
+                    sniper.grok_wake(dict(e, phase="RETEST"), self.end, "alert", Mock())
                     thread.assert_not_called()
         post.assert_not_called()
 
@@ -751,22 +810,23 @@ class ScannerTests(unittest.TestCase):
     @patch("app.send")
     @patch("app.collect_scan")
     @patch("builtins.print")
-    def test_grok_phases_and_failure_isolation(self, log, collect, send, post, thread):
+    @patch("app.reserve_wake", return_value=True)
+    def test_grok_phases_and_failure_isolation(self, reserve, log, collect, send, post, thread):
         thread.side_effect = lambda target, **kw: Mock(start=target)
         post.side_effect = [TimeoutError("test-secret"), Mock(status_code=200)]
         e = self.pick()
         s = Mock(users={1})
         s.memory.recent.return_value = []
-        for phase in ("ARMED", "WATCH", "TRIGGERED", "WATCH_ONLY", "INVALIDATED"):
+        for phase in ("ARMED", "WATCH", "RETEST", "TRIGGERED", "WATCH_ONLY", "INVALIDATED"):
             item = dict(e, phase=phase)
             collect.return_value = ({"BTC": True}, [item, item])
             sniper.scan_once(s, self.end)
         s.memory.record.return_value = False
         collect.return_value = ({"BTC": True}, [e])
         sniper.scan_once(s, self.end)
-        self.assertEqual(send.call_count, 5)
+        self.assertEqual(send.call_count, 6)
         self.assertEqual(post.call_count, 2)
-        for call, phase in zip(post.call_args_list, ["ARMED", "TRIGGERED"]):
+        for call, phase in zip(post.call_args_list, ["RETEST", "TRIGGERED"]):
             self.assertEqual(call.kwargs["headers"]["Authorization"], "Bearer test-secret")
             self.assertFalse(call.kwargs["follow_redirects"])
             self.assertEqual(call.kwargs["json"]["phase"], phase)
