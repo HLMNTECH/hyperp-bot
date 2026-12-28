@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from bot import handle, send, telegram
 from memory import Memory
+from storm_watch import StormWatch
 from terminal import Venue
 
 
@@ -782,7 +783,7 @@ def pressure_warning(e, bars, data, end):
         return dict(e, phase="PRESSURE", flow={"5m": row})
 
 
-def collect_scan(end, active=()):
+def collect_scan(end, active=(), context=None):
     universe = UNIVERSE if end % 900 == 0 else tuple({e["coin"] for e in active})
     if not universe:
         return {}, []
@@ -818,6 +819,10 @@ def collect_scan(end, active=()):
             # Direct 5m structural invalidation must survive an intelligence outage.
             print("Sniper snapshot unavailable", type(exc).__name__, flush=True)
             snap = {}
+    if context is not None:
+        context["data"] = snap.get("BTC") or {}
+        if ("BTC", "5m") in rows:
+            context["bars"] = rows["BTC", "5m"]
     for c in universe:
         data = snap.get(c) or {}
 
@@ -1169,17 +1174,58 @@ def grok_wake(event, end, message, memory):
         print("WARN Grok wake worker unavailable", flush=True)
 
 
-def scan_once(s, end):
+def storm_cycle(s, watch, end, context, mode, btc_alert):
+    # Run after normal delivery. Never retry or block a scanner cycle on storm data.
+    if mode not in ("shadow", "telegram") or end <= watch.end or not 0 <= time.time() - end < 130:
+        return
+    if "bars" in context:
+        bars = context["bars"]
+    else:
+        with httpx.Client(timeout=4, trust_env=False) as client:
+            bars = five_minutes(client, "BTC", end)
+    if not bars:
+        print("WARN Storm BTC missing candles", flush=True)
+        return
+    data = context.get("data", {})
+    flow = {}
+    if 0 <= time.time() - data.get("observed", 0) <= 25:
+        flow = review_flow(data, end).get("5m", {})
+    event = watch.update(bars, flow, end)
+    if not event:
+        return
+    event["eligible"] = watch.notify(event) and not btc_alert
+    print("INFO Storm", mode, json.dumps(event, separators=(",", ":")), flush=True)
+    if mode != "telegram" or not event["eligible"]:
+        return
+    stamp = datetime.fromtimestamp(end, ZoneInfo("America/New_York")).strftime("%H:%M ET")
+    flow_text = (f"CVD {event['cvd']:+.1f} · OI {event['oi']:+.1f} BTC"
+                 if flow else "5m flow unavailable")
+    levels = event["profile"]
+    msg = (
+        f"🌩 BTC · {event['state']} · {stamp}\n"
+        f"{event['bias'].upper()} bias · {event['reason']}\n"
+        f"Close ${event['close']:,.0f} · {event['rv']:.2f}× volume\n"
+        f"Prior hour ${event['low']:,.0f}–${event['high']:,.0f}\n"
+        f"Est. volume center ${levels['poc']:,} · {flow_text}\n"
+        "Context only. No order."
+    )
+    send(min(s.users), msg)
+
+
+def scan_once(s, end, watch=None, mode="off"):
     m = s.memory
     history = m.recent("sniper_sent", 200)
     active = active_watches(history, end)
     full = end % 900 == 0
     expected = set(UNIVERSE) if full else {e["coin"] for e in active}
-    valid, picks = collect_scan(end, active) if expected else ({}, [])
+    context = {}
+    btc_alert = False
+    valid, picks = collect_scan(end, active, context) if expected else ({}, [])
     for e in signal_event(history, picks):
         if not 0 <= time.time() - end < 130:
             break
         ref = e["key"] + e["phase"]
+        btc_alert |= e["coin"] == "BTC"
         msg = alert_text(e, end)
         if m.record("sniper_claim", e, ref):
             grok_wake(e, end, msg, m)
@@ -1188,6 +1234,11 @@ def scan_once(s, end):
     # Only report a completed cycle, including idle ticks and exhausted retries.
     if not expected <= valid.keys() and time.time() - end <= 100:
         return False
+    if watch is not None:
+        try:
+            storm_cycle(s, watch, end, context, mode, btc_alert)
+        except Exception as exc:
+            print("WARN Storm BTC unavailable", type(exc).__name__, flush=True)
     stamp = datetime.fromtimestamp(end, UTC).strftime("%H:%MZ")
     print(
         f"INFO Sniper {stamp} {'15m' if full else '5m'} "
@@ -1213,6 +1264,9 @@ def scanner(s, stop):
         except Exception as exc:
             print("Sniper route fault", type(exc).__name__, flush=True)
             stop.wait(60)
+    mode = os.getenv("STORM_MODE", "shadow").strip().lower()
+    watch = StormWatch() if mode in ("shadow", "telegram") else None
+    print("INFO Storm BTC", mode if watch else "off", flush=True)
     last = None
     while not stop.is_set():
         now = int(time.time())
@@ -1221,7 +1275,7 @@ def scanner(s, stop):
             stop.wait(end + 25 - now)
             continue
         try:
-            if scan_once(s, end):
+            if scan_once(s, end, watch, mode):
                 last = end
         except Exception as exc:
             import traceback
