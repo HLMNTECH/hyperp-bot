@@ -89,3 +89,41 @@ def notify(setup_id, created_at, coin, side, entry, stop, targets, reasoning):
 ```
 
 Use long with stop below entry and all targets above, or short with stop above and targets below. Omit size and other fields. HTTP 200 confirms Telegram accepted the message. 401 means credentials missing or invalid, 422 invalid or stale setup, 409 duplicate, 502 stored but delivery uncertain. Do not regenerate IDs for retries. HYPE does not verify market data supplied by the sender.
+
+## BTC Storm Watch
+
+The existing Sniper loop checks BTC after normal delivery on each completed 5m
+cycle, even without an armed setup. No separate worker, database writes, paid
+data or new Grok wakes. Set STORM_MODE at startup:
+
+- shadow (default) logs changes only. Search for "INFO Storm shadow" and
+  "eligible" to review would-be pings. end is the exclusive UTC close in seconds.
+- telegram opts into private context alerts. Existing BTC setup messages take
+  precedence. A 30-minute per-direction cooldown applies across storm states.
+  Cooldown and prior state are in process memory and reset on restart.
+- off (also unknown settings) disables this feature and its extra requests.
+
+One public BTC candle snapshot (40 bars) per tick at most, skipped when already
+requested for BTC. There is no extra market snapshot request. When a fresh,
+aligned 5m window is already available, CVD and OI can qualify pressure. On
+idle cycles these fields are null and price/volume analysis continues. Missing
+or malformed candle history skips the observation. A gap clears compression
+context. The usual Sniper cycle counts only its original setup scans.
+
+Balance and light-volume probes, compression (two of narrow 30m range, falling
+14-bar ATR and contracting normalized Bollinger width), and rejected 1h sweeps
+are context only. Telegram candidates are:
+
+- pressure near a prior-hour edge with aligned rising OI and CVD in compression,
+  or opposing absorption there with compression or proximity to estimated value
+- a close beyond the prior hour on at least 2x average volume within 30 minutes
+  after compression
+- a rejected sweep on at least 1.5x average volume followed immediately by a
+  close beyond the opposite end of the rejection candle
+
+Volume baseline is the prior 20 closed bars. REVERSAL refers to this local
+pattern only. Profile values are approximate: each of 30 five-minute bars
+before the two signal bars contributes its volume to a single $50 typical-price
+bucket. Expand around the peak to 70% volume and cache until the next quarter
+hour. This proxy cannot resolve traded volume within each candle. None of
+these observations advances a setup, modifies a position or authorizes an order.
