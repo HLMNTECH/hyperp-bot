@@ -1,6 +1,7 @@
 *
 !requirements.txt
 !app.py
+!storm_watch.py
 !bot.py
 !terminal.py
 !memory.py
