@@ -7,3 +7,6 @@
 !memory.py
 !migrations/
 !migrations/*.sql
+
+!test_storm.py
+!test_hype.py

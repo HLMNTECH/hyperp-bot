@@ -65,12 +65,21 @@ def classify(bars, flow, levels):
     prior_low, prior_high = span(bars[-14:-2])
     prior_avg = sum(b["v"] for b in bars[-22:-2]) / 20
     state, direction, reason = "BALANCE", 0, "inside range"
-    if prev["v"] >= 1.5 * prior_avg and prior_avg and (
+    # A lighter sweep needs a directional impulse through the wick.
+    # Compare with prior bodies only, excluding both candles in the pattern.
+    body_avg = sum(abs(b["c"] - b["o"]) for b in bars[-22:-2]) / 20
+    body = abs(c - z["o"])
+    displaced = (body >= max(1.5 * body_avg, .5 * baseline)
+                 and body >= .6 * (z["h"] - z["l"])
+                 and (c - z["o"]) * (c - prev["c"]) > 0)
+    heavy = prev["v"] >= 1.5 * prior_avg
+    if prior_avg and prev["v"] > 0 and (heavy or displaced) and (
         (prev["h"] > prior_high > prev["c"] and c < prev["l"]) or
         (prev["l"] < prior_low < prev["c"] and c > prev["h"])
     ):
         state, direction = "REVERSAL", 1 if c > prev["h"] else -1
-        reason = "sweep rejected, next close broke rejection bar"
+        reason = ("sweep rejected, next close broke rejection bar" if heavy
+                  else "light sweep reclaimed, next candle displaced beyond wick")
     elif (c > high or c < low) and rv >= 1.5:
         state, direction = "EXPANSION", 1 if c > high else -1
         reason = "high-volume close outside prior hour"

@@ -104,8 +104,9 @@ class StormTests(unittest.TestCase):
         fetch.assert_not_called()
         send.assert_not_called()
 
+    @patch("app.storm_flow", return_value={})
     @patch("app.send")
-    def test_opt_in_and_normal_alert_priority(self, send):
+    def test_opt_in_and_normal_alert_priority(self, send, flow):
         self.b[-2].update(h=50060, v=30)
         self.b[-1].update(l=49910, c=49950)
         with patch("app.time.time", return_value=self.end+25):
@@ -119,3 +120,126 @@ class StormTests(unittest.TestCase):
         with patch("app.time.time", return_value=self.end+25):
             self.assertTrue(app.scan_once(self.s, self.end, self.w, "shadow"))
         fetch.assert_called_once()
+
+    def test_light_sweep_displacement_both_sides(self):
+        for sign, bias in [(1, "up"), (-1, "down")]:
+            self.b = candles(self.end)
+            self.b[-2].update(v=6)
+            self.b[-2]["l" if sign == 1 else "h"] = 50000 - sign*45
+            self.b[-1].update(l=49960, h=50040, o=50000+sign*22, c=50000+sign*24)
+            self.assertNotEqual(self.read()["state"], "REVERSAL")
+            self.b[-1].update(o=50000-sign*15, c=50000+sign*39)
+            self.assertEqual((self.read()["state"], self.read()["bias"]), ("REVERSAL", bias))
+
+    def test_dec29_reclaim(self):
+        # Hyperliquid BTC via OpenMarket, Dec 29 2026, 07:15–11:25 UTC.
+        rows = [
+            [48851,48927,48840,48903,60.90146],
+            [48903,48904,48856,48898,170.45318],
+            [48899,48918,48839,48855,47.0131],
+            [48855,48862,48690,48748,271.57804],
+            [48750,48827,48728,48778,109.05216],
+            [48777,48778,48569,48602,993.37867],
+            [48608,48720,48561,48660,429.31649],
+            [48660,48678,48604,48607,203.11832],
+            [48607,48619,48450,48492,280.59405],
+            [48488,48500,48410,48463,237.24296],
+            [48468,48480,48255,48312,676.88512],
+            [48316,48560,48301,48509,674.92536],
+            [48507,48559,48441,48532,725.2326],
+            [48533,48635,48532,48596,158.84703],
+            [48596,48661,48579,48616,268.20241],
+            [48615,48639,48585,48618,38.7295],
+            [48620,48737,48600,48710,345.78186],
+            [48709,48841,48686,48809,242.43692],
+            [48814,48827,48740,48754,79.50769],
+            [48754,48760,48673,48692,39.50207],
+            [48691,48693,48622,48683,70.3416],
+            [48675,48769,48660,48758,77.59501],
+            [48759,48782,48724,48760,83.55224],
+            [48760,48808,48752,48784,51.75608],
+            [48783,48794,48729,48751,31.10345],
+            [48751,48769,48716,48769,21.85674],
+            [48769,48787,48739,48765,14.66898],
+            [48768,48793,48734,48754,29.80411],
+            [48739,48740,48624,48651,57.76792],
+            [48655,48679,48617,48634,37.95617],
+            [48635,48680,48617,48653,51.81234],
+            [48658,48679,48647,48667,32.79988],
+            [48673,48692,48629,48637,19.99611],
+            [48638,48657,48615,48644,27.76404],
+            [48644,48669,48618,48618,21.19074],
+            [48619,48635,48558,48587,42.91678],
+            [48584,48600,48533,48582,120.906],
+            [48581,48607,48557,48560,27.84279],
+            [48555,48579,48546,48561,93.67019],
+            [48561,48561,48498,48499,265.19103],
+            [48499,48509,48416,48416,369.4445],
+            [48420,48452,48334,48337,635.09751],
+            [48340,48365,48220,48256,520.71014],
+            [48255,48304,48217,48262,280.50624],
+            [48262,48343,48261,48300,106.14184],
+            [48301,48315,48232,48263,90.98267],
+            [48264,48280,48223,48241,67.51376],
+            [48242,48259,48202,48213,111.82519],
+            [48213,48266,48190,48194,169.83638],
+            [48194,48255,48150,48255,102.85333],
+            [48255,48339,48255,48338,106.4098],
+        ]
+        bars = [dict(zip(("o", "h", "l", "c", "v"), row)) for row in rows]
+        watch = StormWatch()
+        for i in range(40, len(bars)+1):
+            event = watch.update(bars[i-40:i], {}, 1798528500+i*300)
+            if i in (40, 51):
+                self.assertEqual(event["state"], "EXPANSION" if i == 40 else "REVERSAL")
+                self.assertEqual(event["bias"], "down" if i == 40 else "up")
+            if event:
+                watch.notify(event)
+
+    def test_live_fallback_and_alignment(self):
+        row = dict(start=self.end-300, end_exclusive=self.end, buy=7, sell=10,
+                   cvd_change=-3, oi_change=9)
+        data = dict(observed=self.end+20, flow_5m=row)
+        with patch("app.time.time", return_value=self.end+25), patch(
+            "app.intelligence", return_value={"BTC": data}
+        ) as fetch:
+            self.assertEqual(app.storm_flow({}, self.end)["oi_change"], 9)
+            self.assertEqual(app.storm_flow(data, self.end)["cvd_change"], -3)
+            fetch.assert_called_once()
+            row.update(end_exclusive=self.end+60)
+            self.assertEqual(app.storm_flow({}, self.end), {})
+            fetch.side_effect = TimeoutError
+            self.assertEqual(app.storm_flow({}, self.end), {})
+
+    def test_independent_channels_and_claim(self):
+        self.b[-2].update(h=50060, v=30)
+        self.b[-1].update(l=49910, c=49950)
+        for mode, users, fail_tg, fail_grok, tg_count, grok_count in [
+            ("both", set(), False, False, 0, 1),
+            ("both", {1}, True, False, 1, 1),
+            ("both", {1}, False, True, 1, 1),
+            ("telegram", {1}, False, False, 1, 0),
+            ("grok", {1}, False, False, 0, 1),
+        ]:
+            self.s.users = users
+            self.s.memory.record.side_effect = [True, False]
+            with patch("app.time.time", return_value=self.end+25), patch(
+                "app.storm_flow", return_value={}
+            ), patch("app.send") as send, patch("app.httpx.post") as post, patch(
+                "app.reserve_wake", return_value=True
+            ), patch.dict("os.environ", GROK_WEBHOOK_URL="https://example.invalid",
+                          GROK_WEBHOOK_KEY="fake"), patch(
+                "app.threading.Thread", side_effect=lambda target, **kw: Mock(start=target)
+            ):
+                if fail_tg:
+                    send.side_effect = TimeoutError
+                if fail_grok:
+                    post.side_effect = TimeoutError
+                else:
+                    post.return_value.status_code = 200
+                for _ in range(2):
+                    app.storm_cycle(self.s, StormWatch(), self.end, {"bars": self.b}, mode, False)
+                self.assertEqual((send.call_count, post.call_count), (tg_count, grok_count))
+                if grok_count:
+                    self.assertTrue(post.call_args.kwargs["json"]["alert_only"])
+                    self.assertEqual(post.call_args.kwargs["json"]["phase"], "REVERSAL")

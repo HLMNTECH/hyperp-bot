@@ -1,3 +1,4 @@
+from functools import lru_cache
 import json
 import re
 import os
@@ -21,13 +22,21 @@ HELP = """HYPE · TESTNET · base asset units
 Market entries and closes use IOC with a 0.5% cap. Stops and targets are separate trigger orders."""
 
 
-def send(uid, text, buttons=None):
+@lru_cache(maxsize=8)
+def verify_private(uid):
+    chat = telegram("getChat", {"chat_id": uid})
+    require(chat["type"] == "private" and chat["id"] == uid, "Private chat required")
+
+
+def send(uid, text, buttons=None, *, private=False):
+    if private:
+        verify_private(uid)
     payload = dict(chat_id=uid, text=text[:4000])
     if buttons:
         payload["reply_markup"] = {
             "inline_keyboard": [[{"text": t, "callback_data": d}] for t, d in buttons]
         }
-    telegram("sendMessage", payload)
+    return telegram("sendMessage", payload)
 
 
 def telegram(method, payload):
