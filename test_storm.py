@@ -243,3 +243,21 @@ class StormTests(unittest.TestCase):
                 if grok_count:
                     self.assertTrue(post.call_args.kwargs["json"]["alert_only"])
                     self.assertEqual(post.call_args.kwargs["json"]["phase"], "REVERSAL")
+
+    def test_private_recipient_and_receipt(self):
+        import bot
+        bot.verify_private.cache_clear()
+        self.addCleanup(bot.verify_private.cache_clear)
+        with patch("bot.telegram", side_effect=[
+            {"type": "group", "id": 1}, {"type": "private", "id": 1},
+            {"message_id": 42}
+        ]) as api:
+            with self.assertRaises(bot.Refused):
+                bot.send(1, "test", private=True)
+            self.assertEqual(bot.send(1, "test", private=True)["message_id"], 42)
+            self.assertEqual([c.args[0] for c in api.call_args_list],
+                             ["getChat", "getChat", "sendMessage"])
+
+    def test_telegram_disabled(self):
+        with patch.dict("os.environ", TELEGRAM_USERS="", TELEGRAM_TOKEN=""):
+            self.assertEqual(app.telegram_users(), set())
