@@ -261,3 +261,25 @@ class StormTests(unittest.TestCase):
     def test_telegram_disabled(self):
         with patch.dict("os.environ", TELEGRAM_USERS="", TELEGRAM_TOKEN=""):
             self.assertEqual(app.telegram_users(), set())
+
+    def test_idle_http_snapshot_contract(self):
+        import httpx
+        requests = []
+        def respond(request):
+            requests.append(request)
+            row = dict(start=self.end-300, end_exclusive=self.end, buy=32, sell=6,
+                       cvd_change=26, oi_change=18)
+            data = {"BTC": dict(observed=self.end+5, flow_5m=row)}
+            return httpx.Response(200, json={"result": {"structuredContent": data}})
+
+        client = httpx.Client
+        def offline(**kwargs):
+            return client(transport=httpx.MockTransport(respond), **kwargs)
+
+        with patch("app.httpx.Client", side_effect=offline), patch(
+            "app.time.time", return_value=self.end+25
+        ):
+            flow = app.storm_flow({}, self.end)
+        self.assertEqual(requests[0].headers["accept"], "application/json, text/event-stream")
+        self.assertEqual(flow["cvd_change"], 26)
+        self.assertEqual(flow["oi_change"], 18)

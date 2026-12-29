@@ -299,6 +299,9 @@ UNIVERSE = ('BTC','ETH','SOL','ZEC')
 SOURCE = 'https://hype-intelligence-production.up.railway.app/mcp'
 
 
+MCP_HEADERS = {"Accept": "application/json, text/event-stream"}
+
+
 def intelligence(client, name, **args):
     response = client.post(SOURCE, json={'jsonrpc':'2.0','id':1,'method':'tools/call',
         'params':{'name':name,'arguments':args}})
@@ -803,7 +806,7 @@ def collect_scan(end, active=(), context=None):
         return {}, []
     valid, picks = {}, []
     with httpx.Client(
-        headers={"Accept": "application/json, text/event-stream"},
+        headers=MCP_HEADERS,
         timeout=8,
         trust_env=False,
     ) as client:
@@ -1220,7 +1223,8 @@ def notify_telegram(s, message, ref):
 def storm_flow(data, end):
     # Only accept the exact completed window, never a shifted rolling sample.
     def aligned(snapshot):
-        if snapshot and 0 <= time.time() - snapshot.get("observed", 0) <= 25:
+        observed = (snapshot or {}).get("observed", 0)
+        if observed >= end and 0 <= time.time() - observed < 60:
             return review_flow(snapshot, end).get("5m", {})
         return {}
 
@@ -1228,14 +1232,17 @@ def storm_flow(data, end):
         cached = aligned(data)
         if cached:
             return cached
-        with httpx.Client(timeout=4, trust_env=False) as client:
-            fresh = intelligence(client, "market_snapshot").get("BTC")
-        flow = aligned(fresh)
-        if not flow:
-            print("WARN Storm no aligned BTC flow", end, flush=True)
-        return flow
+        with httpx.Client(headers=MCP_HEADERS, timeout=4, trust_env=False) as client:
+            fresh = intelligence(client, "market_snapshot").get("BTC") or {}
+            flow = aligned(fresh)
+            if not flow:
+                row = fresh.get("flow_5m") or {}
+                print("WARN Storm missing aligned flow", end, fresh.get("observed"),
+                      row.get("end_exclusive"), flush=True)
+            return flow
     except Exception as exc:
-        print("WARN Storm flow unavailable", end, type(exc).__name__, flush=True)
+        print("WARN Storm flow unavailable", end, type(exc).__name__,
+              getattr(getattr(exc, "response", None), "status_code", ""), flush=True)
         return {}
 
 
@@ -1255,6 +1262,8 @@ def storm_cycle(s, watch, end, context, mode, btc_alert):
     flow = {}
     if mode != "shadow":
         flow = storm_flow(data, end)
+        if flow:
+            print("INFO Storm aligned 5m", end, round(flow["cvd_change"], 2), round(flow["oi_change"], 2), flush=True)
     elif 0 <= time.time() - data.get("observed", 0) <= 25:
         flow = review_flow(data, end).get("5m", {})
     event = watch.update(bars, flow, end)
