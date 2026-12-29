@@ -18,6 +18,17 @@ from storm_watch import StormWatch
 from terminal import Venue
 
 
+def telegram_users():
+    try:
+        users = {int(x) for x in os.getenv("TELEGRAM_USERS", "").split(",")}
+        if min(users) > 0 and os.getenv("TELEGRAM_TOKEN", "").strip():
+            return users
+    except ValueError:
+        pass
+    print("WARN Telegram disabled: missing or invalid configuration", flush=True)
+    return set()
+
+
 def worker(app, stop):
     # One Telegram consumer even during rolling replacements.
     while not stop.is_set():
@@ -66,6 +77,9 @@ def poll(app, stop, leader):
                 s.synced = time.monotonic()
         except Exception as e:
             print("Sync fault", type(e).__name__, flush=True)
+        if not s.users:
+            stop.wait(3)
+            continue
         try:
             for u in telegram(
                 "getUpdates",
@@ -91,9 +105,8 @@ def poll(app, stop, leader):
 @asynccontextmanager
 async def lifespan(app):
     s = app.state
-    s.users = {int(x) for x in os.environ["TELEGRAM_USERS"].split(",")}
-    if min(s.users) <= 0 or not os.environ["TELEGRAM_TOKEN"]:
-        raise RuntimeError("Telegram configuration required")
+    s.users = telegram_users()
+    s.telegram_pool = ThreadPoolExecutor(1, thread_name_prefix="alerts")
     s.memory = Memory(
         os.environ["DATABASE_URL"], to_checksum_address(os.environ["HL_ACCOUNT"])
     )
@@ -106,6 +119,7 @@ async def lifespan(app):
     yield
     stop.set()
     t.join(10)
+    s.telegram_pool.shutdown(wait=True)
 
 
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -119,7 +133,7 @@ def health():
 @app.get("/ready")
 def ready():
     s = app.state
-    if time.monotonic() - min(s.polled, s.synced) > 45:
+    if time.monotonic() - (min(s.polled, s.synced) if s.users else s.synced) > 45:
         raise HTTPException(503)
     s.memory.control()
     return {"ready": True}
@@ -1133,13 +1147,6 @@ def grok_wake(event, end, message, memory):
     if (event.get("rr") or 0) < 2 or not event.get("fraction"):
         print("INFO Grok skipped", event["coin"], phase, "reward", flush=True)
         return
-    url = os.getenv("GROK_WEBHOOK_URL", "").strip()
-    key = os.getenv("GROK_WEBHOOK_KEY", "").strip()
-    if not (url or key):
-        return
-    if not (key and url.startswith("https://")):
-        print("WARN Grok webhook requires HTTPS and key", flush=True)
-        return
     payload = {
         "event_id": f"{event['key']}:{phase}",
         "closed_at": datetime.fromtimestamp(end, UTC).isoformat(),
@@ -1152,6 +1159,18 @@ def grok_wake(event, end, message, memory):
         )},
     }
 
+    enqueue_grok(event, payload, memory)
+
+
+def enqueue_grok(event, payload, memory):
+    phase = event["phase"]
+    url = os.getenv("GROK_WEBHOOK_URL", "").strip()
+    key = os.getenv("GROK_WEBHOOK_KEY", "").strip()
+    if not (url or key):
+        return
+    if not (key and url.startswith("https://")):
+        print("WARN Grok webhook requires HTTPS and key", flush=True)
+        return
     def deliver():
         # No redirects or automatic retries. An ambiguous timeout may have
         # already started a billable run. Never log URLs, tokens or bodies.
@@ -1160,13 +1179,15 @@ def grok_wake(event, end, message, memory):
                 url, headers={"Authorization": f"Bearer {key}"}, json=payload,
                 follow_redirects=False, timeout=5.0,
             )
-            status = "accepted" if response.status_code == 200 else f"HTTP {response.status_code}"
+            status = "accepted" if 200 <= response.status_code < 300 else f"HTTP {response.status_code}"
         except Exception:
             status = "delivery unknown"
         print(f"Grok wake {event['coin']} {phase} {status}", flush=True)
 
     try:
-        if not reserve_wake(memory, event["coin"], event["side"]):
+        # Context alerts must never consume the Sniper setup cooldown.
+        bucket = ("storm:" if payload.get("source") == "storm" else "") + event["side"]
+        if not reserve_wake(memory, event["coin"], bucket):
             print("INFO Grok skipped", event["coin"], phase, "cooldown", flush=True)
             return
         threading.Thread(target=deliver, name="grok-wake", daemon=True).start()
@@ -1174,9 +1195,53 @@ def grok_wake(event, end, message, memory):
         print("WARN Grok wake worker unavailable", flush=True)
 
 
+def notify_telegram(s, message, ref):
+    if len(s.users) != 1:
+        print("INFO Telegram skipped", ref, "no unique recipient", flush=True)
+        return
+
+    def deliver():
+        try:
+            receipt = send(min(s.users), message, private=True)
+            print("INFO Telegram accepted", ref, receipt.get("message_id"), flush=True)
+        except Exception as exc:
+            print("WARN Telegram delivery unconfirmed", ref, type(exc).__name__, flush=True)
+
+    pool = getattr(s, "telegram_pool", None)
+    if isinstance(pool, ThreadPoolExecutor):
+        try:
+            pool.submit(deliver)
+        except RuntimeError:
+            print("WARN Telegram worker stopped", ref, flush=True)
+    else:
+        deliver()
+
+
+def storm_flow(data, end):
+    # Only accept the exact completed window, never a shifted rolling sample.
+    def aligned(snapshot):
+        if snapshot and 0 <= time.time() - snapshot.get("observed", 0) <= 25:
+            return review_flow(snapshot, end).get("5m", {})
+        return {}
+
+    try:
+        cached = aligned(data)
+        if cached:
+            return cached
+        with httpx.Client(timeout=4, trust_env=False) as client:
+            fresh = intelligence(client, "market_snapshot").get("BTC")
+        flow = aligned(fresh)
+        if not flow:
+            print("WARN Storm no aligned BTC flow", end, flush=True)
+        return flow
+    except Exception as exc:
+        print("WARN Storm flow unavailable", end, type(exc).__name__, flush=True)
+        return {}
+
+
 def storm_cycle(s, watch, end, context, mode, btc_alert):
     # Run after normal delivery. Never retry or block a scanner cycle on storm data.
-    if mode not in ("shadow", "telegram") or end <= watch.end or not 0 <= time.time() - end < 130:
+    if mode not in ("shadow", "telegram", "grok", "both") or end <= watch.end or not 0 <= time.time() - end < 130:
         return
     if "bars" in context:
         bars = context["bars"]
@@ -1188,14 +1253,16 @@ def storm_cycle(s, watch, end, context, mode, btc_alert):
         return
     data = context.get("data", {})
     flow = {}
-    if 0 <= time.time() - data.get("observed", 0) <= 25:
+    if mode != "shadow":
+        flow = storm_flow(data, end)
+    elif 0 <= time.time() - data.get("observed", 0) <= 25:
         flow = review_flow(data, end).get("5m", {})
     event = watch.update(bars, flow, end)
     if not event:
         return
-    event["eligible"] = watch.notify(event) and not btc_alert
+    event["eligible"] = not btc_alert and watch.notify(event)
     print("INFO Storm", mode, json.dumps(event, separators=(",", ":")), flush=True)
-    if mode != "telegram" or not event["eligible"]:
+    if mode == "shadow" or not event["eligible"]:
         return
     stamp = datetime.fromtimestamp(end, ZoneInfo("America/New_York")).strftime("%H:%M ET")
     flow_text = (f"CVD {event['cvd']:+.1f} · OI {event['oi']:+.1f} BTC"
@@ -1209,7 +1276,17 @@ def storm_cycle(s, watch, end, context, mode, btc_alert):
         f"Est. volume center ${levels['poc']:,} · {flow_text}\n"
         "Context only. No order."
     )
-    send(min(s.users), msg)
+    ref = f"storm-BTC-{end}-{event['state']}"
+    if not s.memory.record("storm_claim", event, ref):
+        return
+    if mode in ("telegram", "both"):
+        notify_telegram(s, msg, ref)
+    if mode in ("grok", "both") and event["state"] in ("REVERSAL", "EXPANSION"):
+        payload = dict(event, source="storm", event_id=ref, phase=event["state"],
+                       side="LONG" if event["bias"] == "up" else "SHORT",
+                       closed_at=datetime.fromtimestamp(end, UTC).isoformat(),
+                       alert_only=True, alert=msg, flow={"5m": flow} if flow else {})
+        enqueue_grok(payload, payload, s.memory)
 
 
 def scan_once(s, end, watch=None, mode="off"):
@@ -1228,8 +1305,12 @@ def scan_once(s, end, watch=None, mode="off"):
         btc_alert |= e["coin"] == "BTC"
         msg = alert_text(e, end)
         if m.record("sniper_claim", e, ref):
-            grok_wake(e, end, msg, m)
-            send(min(s.users), msg)
+            notify_telegram(s, msg, ref)
+            try:
+                grok_wake(e, end, msg, m)
+            except Exception as exc:
+                print("WARN Grok notification failed", ref, type(exc).__name__, flush=True)
+            # Legacy history is the scanner state, independent of delivery receipts.
             m.record("sniper_warning" if e["phase"] == "PRESSURE" else "sniper_sent", e, ref)
     # Only report a completed cycle, including idle ticks and exhausted retries.
     if not expected <= valid.keys() and time.time() - end <= 100:
@@ -1250,22 +1331,11 @@ def scan_once(s, end, watch=None, mode="off"):
 
 
 def scanner(s, stop):
-    if os.getenv("SNIPER_ENABLED", "true").lower() != "true" or len(s.users) != 1:
-        print("Sniper paused: disabled or ambiguous recipient", flush=True)
+    if os.getenv("SNIPER_ENABLED", "true").lower() != "true":
+        print("Sniper paused: disabled", flush=True)
         return
-    while not stop.is_set():
-        try:
-            chat = telegram("getChat", {"chat_id": min(s.users)})
-            if chat["type"] != "private" or chat["id"] != min(s.users):
-                print("Sniper paused: private chat required", flush=True)
-                return
-            print("Sniper private route verified", flush=True)
-            break
-        except Exception as exc:
-            print("Sniper route fault", type(exc).__name__, flush=True)
-            stop.wait(60)
     mode = os.getenv("STORM_MODE", "shadow").strip().lower()
-    watch = StormWatch() if mode in ("shadow", "telegram") else None
+    watch = StormWatch() if mode in ("shadow", "telegram", "both", "grok") else None
     print("INFO Storm BTC", mode if watch else "off", flush=True)
     last = None
     while not stop.is_set():
