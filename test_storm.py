@@ -283,3 +283,17 @@ class StormTests(unittest.TestCase):
         self.assertEqual(requests[0].headers["accept"], "application/json, text/event-stream")
         self.assertEqual(flow["cvd_change"], 26)
         self.assertEqual(flow["oi_change"], 18)
+
+    def test_clock_skew_never_shifts_flow_window(self):
+        row = dict(start=self.end-300, end_exclusive=self.end, buy=3, sell=1,
+                   cvd_change=2, oi_change=4)
+        data = dict(observed=self.end+27, flow_5m=row)
+        with patch("app.time.time", return_value=self.end+25), patch(
+            "app.intelligence", return_value={"BTC": data}
+        ):
+            self.assertEqual(app.storm_flow({}, self.end)["cvd_change"], 2)
+            data["observed"] += 10
+            self.assertEqual(app.storm_flow({}, self.end), {})
+            data["observed"] -= 10
+            row["end_exclusive"] += 1
+            self.assertEqual(app.storm_flow({}, self.end), {})
