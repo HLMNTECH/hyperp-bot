@@ -1224,7 +1224,9 @@ def storm_flow(data, end):
     # Only accept the exact completed window, never a shifted rolling sample.
     def aligned(snapshot):
         observed = (snapshot or {}).get("observed", 0)
-        if observed >= end and 0 <= time.time() - observed < 60:
+        # Source and Railway clocks differed by ~2s in production. The
+        # authoritative start/end of the data must still match exactly.
+        if observed >= end and -5 <= time.time() - observed < 60:
             return review_flow(snapshot, end).get("5m", {})
         return {}
 
