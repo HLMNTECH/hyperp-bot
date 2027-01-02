@@ -1,10 +1,14 @@
 """On-demand, read-only trader lookup. No wallet keys or account mutations."""
 from dataclasses import dataclass
+import math
 import os
 import re
 import time
 
 import httpx
+
+
+HANDLE = r"@?[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}"
 
 
 @dataclass(frozen=True)
@@ -42,7 +46,7 @@ def recent_perps(address):
 
 
 def lookup(args) -> list[Wallet] | str:
-    if len(args) != 1 or not re.fullmatch(r"@?[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}", args[0]):
+    if len(args) != 1 or not re.fullmatch(HANDLE, args[0]):
         return "Usage: /fomo @handle"
     handle = args[0].lstrip("@")
     key = os.getenv("FOMO_API_KEY", "").strip()
@@ -85,3 +89,53 @@ def lookup(args) -> list[Wallet] | str:
         return matches or f"@{handle} · No usable wallet on file."
     except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError):
         return "FOMO lookup unavailable. Try again later."
+
+
+WINDOWS = ("24h", "7d", "30d", "all")
+
+
+def perps_board(window):
+    """Preserve FOMO's perps-only ranking. Never substitute spot or account PnL."""
+    if window not in WINDOWS:
+        return "Unsupported ranking window."
+    key = os.getenv("FOMO_API_KEY", "").strip()
+    if not key:
+        return "FOMO lookup disabled. Set FOMO_API_KEY in Railway."
+    try:
+        response = httpx.get(
+            "https://api.fomoapi.io/v2/leaderboard/perps",
+            params={"window": window, "limit": 25},
+            headers={"Authorization": f"Bearer {key}"}, timeout=5,
+        )
+        if response.status_code in (401, 403):
+            return "FOMO access denied. Check the Railway API key and plan."
+        if response.status_code in (402, 429):
+            return "FOMO credit or rate limit reached."
+        data = response.raise_for_status().json()
+        for _ in range(3):
+            if not isinstance(data, dict):
+                break
+            data = next((data[k] for k in ("traders", "leaderboard", "results", "items",
+                        "entries", "rankings", "rows", "users", "data") if k in data), None)
+        if not isinstance(data, list):
+            return "Unexpected FOMO leaderboard response. Rankings unavailable."
+        board = []
+        for rank, row in enumerate(data[:25], 1):
+            if not isinstance(row, dict):
+                continue
+            trader = row.get("user") or row.get("trader") or row.get("profile")
+            trader = trader if isinstance(trader, dict) else {}
+            handle = row.get("handle") or trader.get("handle") or row.get("username") or trader.get("username")
+            if not isinstance(handle, str) or not re.fullmatch(HANDLE, handle):
+                continue
+            pnl = next((row[k] for k in ("perpsPnlUsd", "perpsPnl", "perpPnl", "pnlUsd",
+                        "pnl", "totalPnlUsd", "totalPnl", "profitUsd") if row.get(k) is not None), None)
+            try:
+                value = float(str(pnl))
+                label = f"{'-' if value < 0 else ''}${abs(value):,.2f}" if math.isfinite(value) and abs(value) < 1e18 else "PnL unavailable"
+            except ValueError:
+                label = "PnL unavailable"
+            board.append((rank, handle.lstrip("@"), label))
+        return board or "No readable FOMO perp traders for this window."
+    except (httpx.HTTPError, ValueError):
+        return "FOMO leaderboard unavailable. Try again later."

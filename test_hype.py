@@ -1039,6 +1039,53 @@ class FomoTests(unittest.TestCase):
         post.assert_not_called()
 
 
+    @patch.dict("bot._boards",clear=True)
+    @patch("bot.telegram")
+    def test_top_perps(self, api, get, post):
+        m = Mock()
+        msg = {"from":{"id":7},"chat":{"type":"private","id":7},"text":"/top perps"}
+        data = get.return_value.raise_for_status.return_value.json
+        data.return_value = {"data":{"leaderboard":[{"user":{"handle":f"t{i}"},"perpsPnl":-1234}
+                                                    for i in range(25)]}}
+        handle({"message":msg},None,m,{8})
+        get.assert_not_called()
+        handle({"message":msg},None,m,{7})
+        self.assertEqual(get.call_args.kwargs["params"],{"limit":25,"window":"7d"})
+        self.assertTrue(get.call_args.args[0].endswith("/leaderboard/perps"))
+        def button(i):
+            return api.call_args.args[1]["reply_markup"]["inline_keyboard"][i][0]["callback_data"]
+        def tap(action):
+            handle({"callback_query":{"from":{"id":7},"message":msg,"id":"q","data":action}},None,m,{7})
+        self.assertIn("-$1,234.00",api.call_args.args[1]["text"])
+        tap(button(-1))
+        self.assertIn("@t5 ",api.call_args.args[1]["text"])
+        self.assertEqual(get.call_count,1)
+        m.save_wallets.assert_not_called()
+        action = button(0)
+        data.return_value = {"handle":"t5","wallets":{"evm":"0x"+"b"*40,"solana":"A"*44},
+                             "verified":{"evm":True,"solana":True}}
+        post.return_value.raise_for_status.return_value.json.return_value = []
+        tap(action)
+        self.assertIn("t5",str(get.call_args))
+        self.assertEqual([w.chain for w in m.save_wallets.call_args.args[1]],["EVM"])
+        self.assertEqual(api.call_args.args[1]["reply_markup"]["inline_keyboard"][0][0]["copy_text"]["text"],"0x"+"b"*40)
+        with patch("bot.time.monotonic",return_value=1e14):
+            tap(action)
+        self.assertIn("expired",api.call_args.args[1]["text"])
+        self.assertEqual(get.call_count,2)
+
+    def test_board_failures(self,get,post):
+        from fomo import perps_board
+        self.assertIn("Unsupported",perps_board("bad"))
+        get.assert_not_called()
+        get.return_value.status_code = 429
+        self.assertIn("limit",perps_board("30d"))
+        get.return_value.status_code = 200
+        get.return_value.raise_for_status.return_value.json.return_value = {"bad":[]}
+        self.assertIn("Unexpected",perps_board("24h"))
+        post.assert_not_called()
+
+
 @unittest.skipUnless(os.getenv("TEST_DATABASE_URL"), "Use disposable PostgreSQL")
 class WalletDatabase(unittest.TestCase):
     def test_history(self):

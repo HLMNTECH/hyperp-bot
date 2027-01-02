@@ -145,3 +145,9 @@ History begins with successful lookups after deployment. It is private to the
 Telegram user and bot account. Repeating a handle and address updates its
 timestamp and verification status. Changed addresses stay in history.
 Reading history uses no FOMO credits. Only /fomo refreshes the data.
+
+### Perps research in private Telegram chats
+
+Use `/top perps` for the 7-day FOMO perps PnL ranking or specify `24h`, `7d`, `30d`, or `all` after perps. Browse up to 25 traders, five per page. Each user and window gets a five-minute snapshot. Paging uses no additional FOMO requests. A fresh leaderboard costs 250 credits at the documented rate.
+
+Tap a trader to request their EVM wallet (up to 2,500 credits per lookup). Tap Copy to paste it into Hyperdash. The selection saves to /wallets. Check verification and compare recent Hyperliquid fills before attributing activity to an address. Rankings alone do not verify wallet activity. No automatic tracking or orders.
