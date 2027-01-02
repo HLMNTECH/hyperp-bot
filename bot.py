@@ -3,17 +3,19 @@ from functools import lru_cache
 import json
 import re
 import os
+import secrets
 import time
 from decimal import Decimal as D
 
 import httpx
 
-from fomo import Wallet, lookup as fomo_lookup
+from fomo import WINDOWS, Wallet, lookup as fomo_lookup, perps_board
 from memory import enabled
 from terminal import Refused, require
 
 HELP = """HYPE · TESTNET · base asset units
 /journal · mainnet read-only, last 24h
+/top perps [24h | 7d | 30d | all] · ranked traders
 /fomo @handle · wallets + recent Hyperliquid fills
 /wallets · saved FOMO addresses
 /balance /positions /price BTC /orders /history /pnl
@@ -136,6 +138,60 @@ def wallet_page(uid, m, args):
                         [Wallet(*row) for row in rows[:size]], nav)
 
 
+# One short-lived snapshot per allowed user and window. Buttons refer to the
+# exact snapshot so a refresh cannot silently change which wallet is selected.
+_boards = {}
+
+
+def top_perps(uid, args, callback):
+    if callback:
+        if len(args) != 3 or not re.fullmatch(r"[pw][0-9]{1,2}", args[2]):
+            return None
+        window, token, action = args
+    else:
+        if (len(args) not in (1, 2) or args[0].lower() != "perps"
+                or (len(args) == 2 and args[1].lower() not in WINDOWS)):
+            return send(uid, "Usage: /top perps [24h | 7d | 30d | all]")
+        window = args[1].lower() if len(args) == 2 else "7d"
+        action = "p0"
+    snapshot = _boards.get((uid, window))
+    if not snapshot or time.monotonic() - snapshot[0] >= 300:
+        if callback:
+            return send(uid, "Ranking expired. Run /top perps again.")
+        rows = perps_board(window)
+        if isinstance(rows, str):
+            return send(uid, rows)
+        snapshot = (time.monotonic(), secrets.token_hex(6), rows)
+        _boards[uid, window] = snapshot
+    _, current, rows = snapshot
+    if callback and token != current:
+        return send(uid, "Ranking refreshed. Use the latest list.")
+    index = int(action[1:])
+    if action.startswith("w"):
+        if index < len(rows):
+            return (rows[index][1],)
+        return None
+    start = index * 5
+    if start >= len(rows):
+        return None
+    prefix = f"/top {window} {current}"
+    lines = [f"FOMO · Perps PnL · {window} · {index+1}/{(len(rows)+4)//5}", ""]
+    keyboard = []
+    for i, (rank, handle, pnl) in enumerate(rows[start:start+5], start):
+        lines.append(f"{rank}. @{handle}  ·  {pnl}")
+        keyboard.append([dict(text=f"{rank} · @{handle[:35]} · EVM", callback_data=f"{prefix} w{i}")])
+    nav = []
+    if start:
+        nav.append(dict(text="‹ Previous", callback_data=f"{prefix} p{index-1}"))
+    if start + 5 < len(rows):
+        nav.append(dict(text="Next ›", callback_data=f"{prefix} p{index+1}"))
+    if nav:
+        keyboard.append(nav)
+    lines.append("\nTap a trader for a wallet lookup · up to 2,500 credits")
+    return telegram("sendMessage", dict(chat_id=uid, text="\n".join(lines),
+                    reply_markup={"inline_keyboard": keyboard}))
+
+
 def handle(update, v, m, users):
     cb = update.get("callback_query")
     msg = cb.get("message", {}) if cb else update.get("message", {})
@@ -158,10 +214,19 @@ def handle(update, v, m, users):
         if not raw.startswith("/"):
             return
         cmd, *a = raw[1:].split()
-        if cmd == "fomo" and not cb:
+        if cmd == "top":
+            selection = top_perps(uid, a, bool(cb))
+            if not isinstance(selection, tuple):
+                return selection
+            a = list(selection)
+        if cmd == "top" or (cmd == "fomo" and not cb):
             result = fomo_lookup(a)
             if isinstance(result, str):
                 return send(uid, result)
+            if cmd == "top":
+                result = [w for w in result if w.chain == "EVM"]
+                if not result:
+                    return send(uid, f"@{a[0]} · No EVM wallet on file.")
             title = "<b>FOMO · Wallets</b>"
             try:
                 m.save_wallets(uid, result)
