@@ -27,6 +27,30 @@ class Memory:
     def db(self):
         return psycopg.connect(self.url, connect_timeout=5)
 
+    def save_wallets(self, uid, wallets):
+        with self.db() as db:
+            for w in wallets:
+                key = w.address.lower() if w.chain == "EVM" else w.address
+                db.execute(
+                    """INSERT INTO wallet_history
+                       (account,owner_id,handle,chain,address_key,address,verified)
+                       VALUES (%s,%s,%s,%s,%s,%s,%s)
+                       ON CONFLICT (account,owner_id,handle,chain,address_key)
+                       DO UPDATE SET searched=now(), address=excluded.address,
+                                     verified=excluded.verified""",
+                    (self.a, uid, w.handle.lower(), w.chain, key, w.address, w.verified),
+                )
+
+    def wallet_history(self, uid, limit, offset):
+        with self.db() as db:
+            return db.execute(
+                """SELECT handle,chain,address,verified,
+                          to_char(searched AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI')
+                   FROM wallet_history WHERE account=%s AND owner_id=%s
+                   ORDER BY searched DESC, handle, chain, address_key LIMIT %s OFFSET %s""",
+                (self.a, uid, limit, offset),
+            ).fetchall()
+
     def record(self, kind, data, ref=None):
         with self.db() as db:
             return (

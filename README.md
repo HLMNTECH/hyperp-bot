@@ -138,3 +138,10 @@ addresses get a Hyperliquid mainnet userFills check. Up to three recent
 perp fills from the latest sample are shown in UTC. Compare coin, time,
 direction and price against the trader's activity. No match is inconclusive.
 No automatic polling, trading, or changes to alert routing.
+
+Use the Copy buttons under a result to copy the exact address. /wallets shows
+saved addresses newest first, six per page, with Older and Newer buttons.
+History begins with successful lookups after deployment. It is private to the
+Telegram user and bot account. Repeating a handle and address updates its
+timestamp and verification status. Changed addresses stay in history.
+Reading history uses no FOMO credits. Only /fomo refreshes the data.

@@ -960,8 +960,9 @@ class FomoTests(unittest.TestCase):
         }
         msg = {"from": {"id": user}, "chat": {"type": chat, "id": user},
                "text": "/fomo " + name}
-        with patch("bot.send", side_effect=lambda uid, text: text):
-            return handle({"message": msg}, None, None, {7})
+        self.memory = Mock()
+        with patch("bot.telegram", side_effect=lambda method, payload: payload["text"]) as self.api:
+            return handle({"message": msg}, None, self.memory, {7})
 
     def test_recent_only(self, get, post):
         now = int(time.time()*1000)
@@ -986,7 +987,7 @@ class FomoTests(unittest.TestCase):
 
     def test_unverified(self, get, post):
         result = self.query(get, verified=False)
-        self.assertIn("EVM · unverified", result)
+        self.assertIn("EVM</b>\nunverified", result)
         self.assertIn("A"*44, result)
         post.assert_not_called()
 
@@ -1000,3 +1001,59 @@ class FomoTests(unittest.TestCase):
         self.assertIn("limit", self.query(get))
         get.side_effect = httpx.ReadTimeout("timeout")
         self.assertIn("unavailable", self.query(get))
+
+    def test_copy_and_save(self, get, post):
+        post.return_value.raise_for_status.return_value.json.return_value = []
+        result = self.query(get)
+        self.assertIn("Saved to /wallets", result)
+        payload = self.api.call_args.args[1]
+        keys = payload["reply_markup"]["inline_keyboard"]
+        self.assertEqual([r[0]["copy_text"]["text"] for r in keys], ["0x"+"b"*40, "A"*44])
+        self.assertEqual(payload["parse_mode"], "HTML")
+        self.assertIn("<code>"+"A"*44+"</code>", result)
+        uid, wallets = self.memory.save_wallets.call_args.args
+        self.assertEqual(uid, 7)
+        self.assertEqual(wallets[0].address, "0x"+"b"*40)
+        get.return_value.status_code = 404
+        self.query(get)
+        self.memory.save_wallets.assert_not_called()
+
+    @patch("bot.telegram")
+    def test_private_history(self, api, get, post):
+        m = Mock()
+        msg = {"from": {"id": 7}, "chat": {"type": "private", "id": 7}, "text": "/wallets"}
+        handle({"message": msg}, None, m, {8})
+        m.wallet_history.assert_not_called()
+        m.wallet_history.return_value = []
+        handle({"message": msg}, None, m, {7})
+        self.assertIn("No saved", api.call_args.args[1]["text"])
+        m.wallet_history.return_value = [("alice","EVM","0x"+"b"*40,False,"2027-01-01 00:00")]*7
+        handle({"message": msg}, None, m, {7})
+        keys = api.call_args.args[1]["reply_markup"]["inline_keyboard"]
+        self.assertEqual(keys[0][0]["copy_text"]["text"], "0x"+"b"*40)
+        self.assertEqual(keys[-1][0]["callback_data"], "/wallets 2")
+        cb = {"id":"cb","from":{"id":7},"message":msg,"data":"/wallets 2"}
+        handle({"callback_query":cb}, None, m, {7})
+        m.wallet_history.assert_called_with(7, 7, 6)
+        get.assert_not_called()
+        post.assert_not_called()
+
+
+@unittest.skipUnless(os.getenv("TEST_DATABASE_URL"), "Use disposable PostgreSQL")
+class WalletDatabase(unittest.TestCase):
+    def test_history(self):
+        from fomo import Wallet
+        url, account = os.environ["TEST_DATABASE_URL"], uuid.uuid4().hex
+        m = Memory(url, account)
+        a = Wallet("Alice", "EVM", "0x"+"A"*40, True)
+        b = Wallet("alice", "EVM", "0x"+"a"*40, False)
+        m.save_wallets(1, [a])
+        m.save_wallets(1, [Wallet("Alice","Solana",x*44,True) for x in ("a","A")])
+        m.save_wallets(1, [b])
+        m = Memory(url, account)
+        rows = m.wallet_history(1, 10, 0)
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[0][:4], ("alice","EVM",b.address,False))
+        self.assertEqual(m.wallet_history(1, 2, 1), rows[1:])
+        self.assertEqual(m.wallet_history(2, 10, 0), [])
+        self.assertEqual(Memory(url, uuid.uuid4().hex).wallet_history(1, 10, 0), [])
