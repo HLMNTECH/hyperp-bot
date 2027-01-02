@@ -3,6 +3,7 @@
 !app.py
 !storm_watch.py
 !bot.py
+!fomo.py
 !terminal.py
 !memory.py
 !migrations/
