@@ -1,9 +1,20 @@
 """On-demand, read-only trader lookup. No wallet keys or account mutations."""
+from dataclasses import dataclass
 import os
 import re
 import time
 
 import httpx
+
+
+@dataclass(frozen=True)
+class Wallet:
+    handle: str
+    chain: str
+    address: str
+    verified: bool
+    searched: str = ""
+    activity: str = ""
 
 
 def recent_perps(address):
@@ -30,7 +41,7 @@ def recent_perps(address):
     return "\n".join(lines)
 
 
-def lookup(args):
+def lookup(args) -> list[Wallet] | str:
     if len(args) != 1 or not re.fullmatch(r"@?[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}", args[0]):
         return "Usage: /fomo @handle"
     handle = args[0].lstrip("@")
@@ -56,7 +67,7 @@ def lookup(args):
             return "FOMO returned a different handle. Wallets withheld."
         wallets = data["wallets"]
         verified = data.get("verified") or {}
-        lines = [f"@{handle} · FOMO API"]
+        matches = []
         for chain, pattern in (("evm", r"0x[0-9a-fA-F]{40}"),
                                ("solana", r"[1-9A-HJ-NP-Za-km-z]{32,44}")):
             address = wallets.get(chain)
@@ -64,14 +75,13 @@ def lookup(args):
                 continue
             label = "EVM" if chain == "evm" else "Solana"
             proof = verified.get(chain) is True
-            lines.append(f"{label} · {'provider verified' if proof else 'unverified'}\n{address}")
+            activity = ""
             if chain == "evm" and proof:
                 try:
-                    lines.append(recent_perps(address))
+                    activity = recent_perps(address)
                 except (httpx.HTTPError, ValueError, TypeError, KeyError, OverflowError):
-                    lines.append("Hyperliquid activity unavailable.")
-        if len(lines) == 1:
-            return f"@{handle} · No usable wallet on file."
-        return "\n\n".join(lines)
+                    activity = "Hyperliquid activity unavailable."
+            matches.append(Wallet(handle, label, address, proof, activity=activity))
+        return matches or f"@{handle} · No usable wallet on file."
     except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError):
         return "FOMO lookup unavailable. Try again later."

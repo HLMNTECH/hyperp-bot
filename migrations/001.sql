@@ -17,3 +17,11 @@ CREATE INDEX IF NOT EXISTS history ON journal(account,kind,seq DESC);
 CREATE OR REPLACE VIEW trades AS SELECT account,seq,data,created,
  (data->>'closedPnl')::numeric AS realized, (data->>'fee')::numeric AS fee
  FROM journal WHERE kind='fill';
+
+CREATE TABLE IF NOT EXISTS wallet_history (
+ account text NOT NULL REFERENCES control, owner_id bigint NOT NULL,
+ handle text NOT NULL, chain text NOT NULL, address_key text NOT NULL,
+ address text NOT NULL, verified boolean NOT NULL, searched timestamptz NOT NULL DEFAULT now(),
+ PRIMARY KEY(account, owner_id, handle, chain, address_key)
+);
+CREATE INDEX IF NOT EXISTS wallet_history_recent ON wallet_history(account, owner_id, searched DESC);

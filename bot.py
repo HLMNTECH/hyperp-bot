@@ -1,3 +1,4 @@
+from html import escape
 from functools import lru_cache
 import json
 import re
@@ -7,13 +8,14 @@ from decimal import Decimal as D
 
 import httpx
 
-from fomo import lookup as fomo_lookup
+from fomo import Wallet, lookup as fomo_lookup
 from memory import enabled
 from terminal import Refused, require
 
 HELP = """HYPE · TESTNET · base asset units
 /journal · mainnet read-only, last 24h
 /fomo @handle · wallets + recent Hyperliquid fills
+/wallets · saved FOMO addresses
 /balance /positions /price BTC /orders /history /pnl
 /long BTC size [limit]  /short BTC size [limit]
 /leverage BTC multiplier (isolated)
@@ -95,6 +97,45 @@ def mainnet_journal():
     return "\n".join(lines)
 
 
+def wallet_reply(uid, title, wallets, nav=None):
+    lines = [title]
+    keyboard = []
+    for i, w in enumerate(wallets, 1):
+        status = "provider verified" if w.verified else "unverified"
+        label = f"{i}. @{w.handle} · {w.chain}"
+        when = f" · {w.searched} UTC" if w.searched else ""
+        lines.append(f"<b>{escape(label)}</b>\n{status}{when}\n<code>{w.address}</code>")
+        if w.activity:
+            lines.append(escape(w.activity[:1200]))
+        keyboard.append([{"text": f"Copy {i} · {w.chain} · …{w.address[-6:]}",
+                          "copy_text": {"text": w.address}}])
+    if nav:
+        keyboard.append(nav)
+    return telegram("sendMessage", dict(chat_id=uid, text="\n\n".join(lines),
+                    parse_mode="HTML", reply_markup={"inline_keyboard": keyboard}))
+
+
+def wallet_page(uid, m, args):
+    if args and (len(args) != 1 or not re.fullmatch(r"[1-9][0-9]{0,6}", args[0])):
+        return send(uid, "Usage: /wallets or /wallets 2")
+    page = int(args[0]) if args else 1
+    size = 6
+    try:
+        rows = m.wallet_history(uid, size + 1, (page - 1) * size)
+    except Exception:
+        return send(uid, "Wallet history unavailable. Try /wallets again later.")
+    if not rows:
+        return send(uid, "No saved wallets yet. Try /fomo @handle." if page == 1
+                    else "No wallets on this page. Use /wallets for the latest.")
+    nav = []
+    if page > 1:
+        nav.append(dict(text="‹ Newer", callback_data=f"/wallets {page-1}"))
+    if len(rows) > size:
+        nav.append(dict(text="Older ›", callback_data=f"/wallets {page+1}"))
+    return wallet_reply(uid, f"<b>Wallet history · {page}</b>\nSaved at lookup · /fomo to refresh",
+                        [Wallet(*row) for row in rows[:size]], nav)
+
+
 def handle(update, v, m, users):
     cb = update.get("callback_query")
     msg = cb.get("message", {}) if cb else update.get("message", {})
@@ -118,7 +159,18 @@ def handle(update, v, m, users):
             return
         cmd, *a = raw[1:].split()
         if cmd == "fomo" and not cb:
-            return send(uid, fomo_lookup(a))
+            result = fomo_lookup(a)
+            if isinstance(result, str):
+                return send(uid, result)
+            title = "<b>FOMO · Wallets</b>"
+            try:
+                m.save_wallets(uid, result)
+                title += " · Saved to /wallets"
+            except Exception:
+                title += " · History unavailable, not saved"
+            return wallet_reply(uid, title, result)
+        if cmd == "wallets":
+            return wallet_page(uid, m, a)
         if cmd == "journal" and not cb:
             if len(users) != 1 or a:
                 return send(uid, "Journal requires a single private recipient and no arguments.")
