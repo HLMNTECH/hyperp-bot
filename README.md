@@ -127,3 +127,14 @@ before the two signal bars contributes its volume to a single $50 typical-price
 bucket. Expand around the peak to 70% volume and cache until the next quarter
 hour. This proxy cannot resolve traded volume within each candle. None of
 these observations advances a setup, modifies a position or authorizes an order.
+
+### Private Telegram wallet lookup
+
+Set FOMO_API_KEY on hyperp-bot only (raw API token, no Bearer prefix).
+Use /fomo @handle in an authorized private chat. Each request queries
+https://fomoapi.io/docs (2,500 credits per wallet hit, 250 per miss).
+The provider's stored mapping may be incomplete. Only provider-verified EVM
+addresses get a Hyperliquid mainnet userFills check. Up to three recent
+perp fills from the latest sample are shown in UTC. Compare coin, time,
+direction and price against the trader's activity. No match is inconclusive.
+No automatic polling, trading, or changes to alert routing.
