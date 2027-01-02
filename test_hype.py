@@ -947,3 +947,56 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(list(sniper.signal_event([e],[w,invalid])),[invalid])
         self.assertIsNone(sniper.pressure_warning(dict(e,side="SHORT"),bars,x,900))
         self.assertIsNone(sniper.pressure_warning(e,[dict(l=102,h=104)],x,900))
+
+
+@patch.dict(os.environ, FOMO_API_KEY="fake-key")
+@patch("fomo.httpx.post")
+@patch("fomo.httpx.get")
+class FomoTests(unittest.TestCase):
+    def query(self, get, *, verified=True, user=7, chat="private", name="@alice"):
+        get.return_value.raise_for_status.return_value.json.return_value = {
+            "handle": "Alice", "wallets": {"evm": "0x" + "b"*40, "solana": "A"*44},
+            "verified": {"evm": verified, "solana": True},
+        }
+        msg = {"from": {"id": user}, "chat": {"type": chat, "id": user},
+               "text": "/fomo " + name}
+        with patch("bot.send", side_effect=lambda uid, text: text):
+            return handle({"message": msg}, None, None, {7})
+
+    def test_recent_only(self, get, post):
+        now = int(time.time()*1000)
+        fill = dict(time=now, coin="BTC", dir="Open Long", sz="1", px="42")
+        post.return_value.raise_for_status.return_value.json.return_value = [
+            fill, dict(fill, time=now-8*86400000, coin="OLD"), dict(fill, dir="Buy")]
+        result = self.query(get)
+        self.assertIn("BTC Open Long", result)
+        self.assertNotIn("OLD", result)
+        self.assertNotIn("Buy", result)
+        self.assertEqual(get.call_args.kwargs["headers"]["Authorization"], "Bearer fake-key")
+        self.assertEqual(post.call_args.kwargs["json"]["user"], "0x"+"b"*40)
+        self.assertNotIn("headers", post.call_args.kwargs)
+
+    def test_access(self, get, post):
+        self.assertIsNone(self.query(get, user=8))
+        self.assertIsNone(self.query(get, chat="group"))
+        self.assertIn("Usage", self.query(get, name="../bad"))
+        os.environ.pop("FOMO_API_KEY")
+        self.assertIn("disabled", self.query(get))
+        get.assert_not_called()
+
+    def test_unverified(self, get, post):
+        result = self.query(get, verified=False)
+        self.assertIn("EVM · unverified", result)
+        self.assertIn("A"*44, result)
+        post.assert_not_called()
+
+    def test_errors(self, get, post):
+        import httpx
+        post.side_effect = httpx.ReadTimeout("timeout")
+        self.assertIn("activity unavailable", self.query(get))
+        get.return_value.status_code = 401
+        self.assertIn("denied", self.query(get))
+        get.return_value.status_code = 429
+        self.assertIn("limit", self.query(get))
+        get.side_effect = httpx.ReadTimeout("timeout")
+        self.assertIn("unavailable", self.query(get))

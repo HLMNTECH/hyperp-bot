@@ -7,11 +7,13 @@ from decimal import Decimal as D
 
 import httpx
 
+from fomo import lookup as fomo_lookup
 from memory import enabled
 from terminal import Refused, require
 
 HELP = """HYPE · TESTNET · base asset units
 /journal · mainnet read-only, last 24h
+/fomo @handle · wallets + recent Hyperliquid fills
 /balance /positions /price BTC /orders /history /pnl
 /long BTC size [limit]  /short BTC size [limit]
 /leverage BTC multiplier (isolated)
@@ -115,6 +117,8 @@ def handle(update, v, m, users):
         if not raw.startswith("/"):
             return
         cmd, *a = raw[1:].split()
+        if cmd == "fomo" and not cb:
+            return send(uid, fomo_lookup(a))
         if cmd == "journal" and not cb:
             if len(users) != 1 or a:
                 return send(uid, "Journal requires a single private recipient and no arguments.")
